@@ -1,11 +1,9 @@
 mod alerts;
 mod bet_scan;
-mod heartbeat;
 mod housekeeping;
 
 pub use alerts::alert_loop;
 pub use bet_scan::bet_scan_cycle;
-pub use heartbeat::heartbeat_cycle;
 pub use housekeeping::housekeeping_cycle;
 
 use crate::scanner::live::{CorrelationDecision, LiveScanner};
