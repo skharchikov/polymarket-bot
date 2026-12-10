@@ -111,11 +111,6 @@ pub fn record_housekeeping() {
     counter!("bot_housekeeping_cycles_total").increment(1);
 }
 
-/// Record a heartbeat.
-pub fn record_heartbeat() {
-    counter!("bot_heartbeats_total").increment(1);
-}
-
 /// Record WS alert processing.
 pub fn record_ws_alert(had_signal: bool) {
     counter!("bot_ws_alerts_total").increment(1);

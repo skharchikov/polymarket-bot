@@ -949,7 +949,7 @@ impl PgPortfolio {
 
     /// Place a copy-trade bet. Same row insert but only touches per-strategy
     /// bankroll/signal counters — the global counters stay untouched so the
-    /// main bot's heartbeat and daily limits are not polluted.
+    /// daily limits are not polluted.
     #[tracing::instrument(skip(self, bet), fields(market_id = %bet.market_id, strategy = %bet.strategy))]
     pub async fn place_copy_bet(&self, bet: &NewBet) -> Result<i32> {
         let side_str = match bet.side {
@@ -1559,37 +1559,6 @@ impl PgPortfolio {
                  Brier score: `{brier:.4}` (market: `{market_brier:.4}`)\n\
                  Skill vs market: `{skill:+.1}%`\n",
             ));
-        }
-
-        // Only fetch open bets for the listing (lightweight — typically <20 rows)
-        if agg.open_count > 0 {
-            #[derive(sqlx::FromRow)]
-            struct OpenBetBrief {
-                question: String,
-                side: String,
-                cost: f64,
-                slipped_price: f64,
-                edge: f64,
-            }
-            let open_list: Vec<OpenBetBrief> = sqlx::query_as(
-                "SELECT question, side, cost, slipped_price, edge \
-                 FROM bets WHERE NOT resolved ORDER BY placed_at DESC",
-            )
-            .fetch_all(&self.pool)
-            .await?;
-
-            msg.push_str("\n\u{1f513} *Open bets:*\n");
-            for bet in &open_list {
-                let side_str = if bet.side == "No" { "NO" } else { "YES" };
-                msg.push_str(&format!(
-                    "\u{2022} _{question}_ \u{2014} {side} \u{20ac}{cost:.2} @ {price:.0}\u{00a2} (edge +{edge:.0}%)\n",
-                    question = crate::format::truncate(&bet.question, 50),
-                    side = side_str,
-                    cost = bet.cost,
-                    price = bet.slipped_price * 100.0,
-                    edge = bet.edge * 100.0,
-                ));
-            }
         }
 
         Ok(msg)
