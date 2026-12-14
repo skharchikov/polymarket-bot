@@ -110,10 +110,9 @@ impl CalibrationCurve {
             "CALIBRATION DATA ({} resolved estimates):",
             self.total_samples
         )];
-        for i in 0..NUM_BINS {
+        for (i, actual) in self.bins.iter().enumerate().take(NUM_BINS) {
             let lo = i as f64 * BIN_WIDTH * 100.0;
             let hi = (i + 1) as f64 * BIN_WIDTH * 100.0;
-            let actual = self.bins[i] * 100.0;
             let expected = (i as f64 + 0.5) * BIN_WIDTH * 100.0;
             let diff = actual - expected;
             let label = if diff.abs() < 3.0 {
