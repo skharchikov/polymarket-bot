@@ -103,9 +103,9 @@ impl<'a> OpenBetView<'a> {
     }
 }
 
-/// Format the open-bets block used in both /open and heartbeat.
+/// Format the open-bets block used in both /open
 ///
-/// `compact = true`  → one-liner per bet (heartbeat)
+/// `compact = true`  → one-liner per bet
 /// `compact = false` → full detail per bet (/open command)
 pub fn format_open_bets(views: &[OpenBetView], compact: bool) -> String {
     if views.is_empty() {

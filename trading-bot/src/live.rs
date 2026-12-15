@@ -39,7 +39,6 @@ pub fn random_victory_gif() -> &'static str {
     VICTORY_GIFS[seed % VICTORY_GIFS.len()]
 }
 
-/// Shared scan stats for heartbeat reporting.
 pub struct ScanStats {
     pub scans_completed: AtomicU64,
     pub markets_scanned: AtomicU64,
@@ -426,35 +425,6 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
         }
     });
 
-    // Spawn heartbeat loop
-    let hb_interval = cfg.heartbeat_interval_mins;
-    let hb_portfolio = Arc::clone(&portfolio);
-    let hb_notifier = Arc::clone(&notifier);
-    let hb_cfg = Arc::clone(&cfg);
-    let hb_stats = Arc::clone(&stats);
-    let hb_strategies = Arc::clone(&strategies);
-    let heartbeat = tokio::spawn(async move {
-        if hb_interval == 0 {
-            // Disabled — park forever
-            std::future::pending::<()>().await;
-            return;
-        }
-        loop {
-            tokio::time::sleep(Duration::from_secs(hb_interval * 60)).await;
-            if let Err(e) = cycles::heartbeat_cycle(
-                &hb_portfolio,
-                &hb_notifier,
-                &hb_cfg,
-                &hb_stats,
-                &hb_strategies,
-            )
-            .await
-            {
-                tracing::error!(err = format!("{e:#}"), "Heartbeat failed");
-            }
-        }
-    });
-
     // --- WebSocket price watcher ---
     let (alert_tx, alert_rx) = mpsc::channel::<ActivityAlert>(100);
 
@@ -531,9 +501,6 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
         }
         r = bet_scan => {
             tracing::error!("Bet scan loop exited: {:?}", r);
-        }
-        r = heartbeat => {
-            tracing::error!("Heartbeat loop exited: {:?}", r);
         }
         r = command_loop => {
             tracing::error!("Command loop exited: {:?}", r);

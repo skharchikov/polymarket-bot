@@ -75,10 +75,6 @@ pub struct AppConfig {
     #[config(env = "LLM_MODEL", default = "gpt-4o")]
     pub llm_model: String,
 
-    /// Heartbeat interval in minutes (0 to disable).
-    #[config(env = "HEARTBEAT_INTERVAL_MINS", default = 60)]
-    pub heartbeat_interval_mins: u64,
-
     /// Expected model retrain interval in hours (matches RETRAIN_MAX_AGE_HOURS).
     #[config(env = "RETRAIN_INTERVAL_HOURS", default = 24)]
     pub retrain_interval_hours: u64,
@@ -217,7 +213,6 @@ impl AppConfig {
             max_model_candidates: 15,
             min_effective_edge: 0.08,
             llm_model: "gpt-4o".into(),
-            heartbeat_interval_mins: 60,
             retrain_interval_hours: 24,
             consensus_agents: 2,
             calibration_min_samples: 20,

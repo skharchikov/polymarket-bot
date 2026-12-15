@@ -81,7 +81,6 @@ polymarket-bot/                  # Cargo workspace root
 │   │   ├── bet_scan.rs          # Signal → Kelly sizing → place bet → log
 │   │   ├── housekeeping.rs      # Resolve bets, stop-loss, expiry exits, calibration
 │   │   ├── alerts.rs            # WS-triggered market reassessment
-│   │   └── heartbeat.rs         # Periodic status reports
 │   ├── model/
 │   │   ├── xgb.rs               # Pure-Rust XGBoost inference (JSON tree traversal)
 │   │   └── sidecar.rs           # HTTP client for Python ensemble server
@@ -220,7 +219,6 @@ Three strategies run simultaneously with independent bankrolls (default €300 e
 - **Bet resolved**: outcome, PnL, per-strategy record + random victory GIF on wins
 - **Price moves**: alerts on 5%+ moves on open bets (1h cooldown per market)
 - **WS-triggered bets**: real-time bets from WebSocket price alerts
-- **Heartbeat**: hourly summary with open bets, scan stats, strategy performance
 - **Daily report**: full portfolio breakdown with Brier score
 
 ## Setup
@@ -303,7 +301,6 @@ All settings via environment variables with sensible defaults:
 | `MIN_KELLY_SIZE` | `0.02` | Min Kelly fraction to emit signal |
 | `MIN_BET_PRICE` | `0.15` | Min entry-side price |
 | `CONSENSUS_AGENTS` | `2` | Number of LLM agents for fallback (1-3) |
-| `HEARTBEAT_INTERVAL_MINS` | `60` | Heartbeat interval (0 = disabled) |
 | `RETRAIN_INTERVAL_HOURS` | `24` | Expected model retrain interval |
 | `METRICS_PORT` | `9000` | Prometheus metrics port |
 
