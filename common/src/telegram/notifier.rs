@@ -1,3 +1,4 @@
+use super::screen::{Screen, Viewer};
 use anyhow::{Context, Result};
 use reqwest::Client;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -60,6 +61,52 @@ pub struct BroadcastResponse {
 /// Disclaimer appended to the last chunk of every message (HTML).
 const FOOTER: &str = "\n\n<i>This is not financial advice. Do your own research.</i>";
 
+/// Result of a card broadcast: `(chat_id, message_id)` delivered, and chats
+/// that permanently failed (to be pruned). Transient failures are omitted.
+#[derive(Debug, Default)]
+pub struct CardBroadcast {
+    pub delivered: Vec<(String, i64)>,
+    pub failed: Vec<String>,
+}
+
+const TELEGRAM_MAX_CHARS: usize = 4096;
+
+/// True when a Telegram error body says the edit changed nothing.
+pub(crate) fn is_not_modified(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v["description"]
+                .as_str()
+                .map(|d| d.contains("message is not modified"))
+        })
+        .unwrap_or_else(|| body.contains("message is not modified"))
+}
+
+/// Card text + footer, truncated (with a trailing `…`) to fit in 4096 chars.
+pub(crate) fn card_text(text: &str) -> String {
+    let budget = TELEGRAM_MAX_CHARS - FOOTER.chars().count();
+    if text.chars().count() <= budget {
+        return format!("{text}{FOOTER}");
+    }
+    let mut t: String = text.chars().take(budget - 1).collect();
+    t.push('…');
+    format!("{t}{FOOTER}")
+}
+
+fn card_body(chat_id: &str, screen: &Screen) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "chat_id": chat_id,
+        "text": card_text(&screen.text),
+        "parse_mode": "HTML",
+        "link_preview_options": {"is_disabled": true},
+    });
+    if !screen.keyboard.is_empty() {
+        body["reply_markup"] = screen.keyboard.to_reply_markup();
+    }
+    body
+}
+
 /// Telegram sendMessage request body.
 #[derive(serde::Serialize)]
 struct SendMessagePayload<'a> {
@@ -92,6 +139,11 @@ impl TelegramNotifier {
     /// The bot identity ("trading"/"copy") used to scope subscribers.
     pub fn bot_kind(&self) -> &str {
         self.bot_kind.as_str()
+    }
+
+    /// The owner's chat id.
+    pub fn owner_chat_id(&self) -> &str {
+        &self.chat_id
     }
 
     /// Check if a chat_id belongs to the bot owner.
@@ -128,6 +180,105 @@ impl TelegramNotifier {
                 }
                 Err(SendError::Transient(body)) => {
                     tracing::warn!(chat_id = %id, username = label, err = %body, "Transient send failure (kept)");
+                }
+            }
+        }
+        resp
+    }
+
+    /// POST a JSON body to a Bot API method; returns the parsed JSON on success.
+    async fn post_card(
+        &self,
+        method: &str,
+        body: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, SendError> {
+        let url = format!("https://api.telegram.org/bot{}/{method}", self.bot_token);
+        let resp = self
+            .client
+            .post(&url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| SendError::Transient(e.to_string()))?;
+        let ok = resp.status().is_success();
+        let text = resp.text().await.unwrap_or_default();
+        if !ok {
+            let code = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v["error_code"].as_i64());
+            return Err(classify_telegram_error(code, &text));
+        }
+        serde_json::from_str(&text).map_err(|e| SendError::Transient(format!("bad JSON: {e}")))
+    }
+
+    /// Send one card (HTML text + footer + optional keyboard); returns its message_id.
+    pub async fn send_card(
+        &self,
+        chat_id: &str,
+        screen: &Screen,
+        reply_to: Option<i64>,
+    ) -> std::result::Result<i64, SendError> {
+        let mut body = card_body(chat_id, screen);
+        if let Some(id) = reply_to {
+            body["reply_parameters"] =
+                serde_json::json!({"message_id": id, "allow_sending_without_reply": true});
+        }
+        let json = self.post_card("sendMessage", &body).await?;
+        json["result"]["message_id"]
+            .as_i64()
+            .ok_or_else(|| SendError::Transient(format!("missing message_id in response: {json}")))
+    }
+
+    /// Edit a card in place. "message is not modified" counts as success.
+    pub async fn edit_card(
+        &self,
+        chat_id: &str,
+        message_id: i64,
+        screen: &Screen,
+    ) -> std::result::Result<(), SendError> {
+        let mut body = card_body(chat_id, screen);
+        body["message_id"] = serde_json::json!(message_id);
+        match self.post_card("editMessageText", &body).await {
+            Ok(_) => Ok(()),
+            Err(SendError::Permanent(b)) if is_not_modified(&b) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Send a per-viewer card to the owner first, then each subscriber (skipping
+    /// the owner chat), paced at 40 ms between sends.
+    pub async fn broadcast_card(
+        &self,
+        subscribers: &[(String, Option<String>)],
+        render: impl Fn(&Viewer) -> Screen,
+    ) -> CardBroadcast {
+        let mut resp = CardBroadcast::default();
+        let owner = Viewer {
+            chat_id: self.chat_id.clone(),
+            is_owner: true,
+        };
+        match self.send_card(&self.chat_id, &render(&owner), None).await {
+            Ok(mid) => resp.delivered.push((self.chat_id.clone(), mid)),
+            Err(e) => tracing::warn!(err = %e, "Owner card send failed"),
+        }
+        for (id, username) in subscribers {
+            if id == &self.chat_id {
+                continue;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let label = username.as_deref().unwrap_or("unknown");
+            let viewer = Viewer {
+                chat_id: id.clone(),
+                is_owner: false,
+            };
+            match self.send_card(id, &render(&viewer), None).await {
+                Ok(mid) => resp.delivered.push((id.clone(), mid)),
+                Err(SendError::Permanent(body)) => {
+                    tracing::debug!(chat_id = %id, username = label, body = %body, "Permanent Telegram failure");
+                    resp.failed.push(id.clone());
+                }
+                Err(SendError::Transient(body)) => {
+                    tracing::warn!(chat_id = %id, username = label, err = %body, "Transient card send failure (kept)");
                 }
             }
         }
@@ -442,5 +593,35 @@ mod tests {
         let msg = "abcde";
         let chunks = split_message(msg, 5);
         assert_eq!(chunks, vec!["abcde"]);
+    }
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+
+    #[test]
+    fn not_modified_detected() {
+        let b = r#"{"ok":false,"error_code":400,"description":"Bad Request: message is not modified: specified new message content and reply markup are exactly the same"}"#;
+        assert!(is_not_modified(b));
+        let c = r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#;
+        assert!(!is_not_modified(c));
+    }
+
+    #[test]
+    fn card_text_truncates_with_ellipsis_and_footer() {
+        let long = "x".repeat(5000);
+        let t = card_text(&long);
+        assert_eq!(t.chars().count(), 4096);
+        assert!(t.ends_with(FOOTER));
+        assert!(t.trim_end_matches(FOOTER).ends_with('…'));
+        let short = card_text("hi");
+        assert_eq!(short, format!("hi{FOOTER}"));
+    }
+
+    #[test]
+    fn owner_chat_id_returned() {
+        let n = TelegramNotifier::new("t", "42", BotKind::Trading);
+        assert_eq!(n.owner_chat_id(), "42");
     }
 }
