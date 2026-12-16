@@ -363,7 +363,6 @@ dependencies = [
  "anyhow",
  "chrono",
  "confique",
- "dotenvy",
  "futures-util",
  "metrics",
  "metrics-exporter-prometheus",
@@ -371,14 +370,12 @@ dependencies = [
  "mimalloc",
  "polymarket-common",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sqlx",
  "tokio",
  "tokio-metrics",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1933,12 +1930,14 @@ dependencies = [
  "metrics-exporter-prometheus",
  "metrics-process",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sqlx",
  "tokio",
  "tokio-metrics",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3453,7 +3452,6 @@ dependencies = [
  "anyhow",
  "chrono",
  "confique",
- "dotenvy",
  "futures-util",
  "metrics",
  "metrics-exporter-prometheus",
@@ -3462,7 +3460,6 @@ dependencies = [
  "polymarket-common",
  "reqwest",
  "rig-core",
- "rustls",
  "serde",
  "serde_json",
  "sqlx",
@@ -3470,7 +3467,6 @@ dependencies = [
  "tokio-metrics",
  "tokio-tungstenite 0.30.0",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

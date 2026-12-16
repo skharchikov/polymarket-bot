@@ -1,6 +1,5 @@
 use anyhow::Result;
 
-use crate::live::broadcast;
 use crate::scanner::copy_trader::fetch_trader_username;
 use crate::state::AppState;
 use polymarket_common::format;
@@ -136,7 +135,7 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
                             pnl = r.pnl,
                             bankroll = r.bankroll,
                         );
-                        broadcast(state, &msg).await;
+                        state.broadcaster.broadcast(&msg).await;
                         tracing::info!(
                             market = %gamma_id,
                             trader = %trader_name,
@@ -383,7 +382,7 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
                         open: open_count,
                     },
                 );
-                broadcast(state, &msg).await;
+                state.broadcaster.broadcast(&msg).await;
                 bets_placed += 1;
             }
             Err(e) => {

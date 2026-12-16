@@ -3,15 +3,12 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::config::AppConfig;
-use crate::live::{ScanStats, broadcast, notify_owner};
-use crate::scanner::live::{LiveScanner, Signal};
+use crate::scanner::live::Signal;
+use crate::state::AppState;
 use crate::strategy::StrategyProfile;
-use crate::telegram::notifier::TelegramNotifier;
 use polymarket_common::format;
 use polymarket_common::metrics;
 use polymarket_common::storage::portfolio::{BetSide, NewBet};
-use polymarket_common::storage::postgres::PgPortfolio;
 
 struct PendingBet<'a> {
     signal: &'a Signal,
@@ -23,15 +20,12 @@ struct PendingBet<'a> {
     fee: f64,
 }
 
-pub async fn bet_scan_cycle(
-    portfolio: &PgPortfolio,
-    notifier: &TelegramNotifier,
-    scanner: &LiveScanner,
-    cfg: &AppConfig,
-    stats: &ScanStats,
-    strategies: &[StrategyProfile],
-    seen_headlines: &mut HashSet<String>,
-) -> Result<()> {
+pub async fn bet_scan_cycle(state: &AppState, seen_headlines: &mut HashSet<String>) -> Result<()> {
+    let portfolio = state.portfolio.as_ref();
+    let scanner = &state.scanner;
+    let cfg = state.cfg.as_ref();
+    let stats = &state.stats;
+    let strategies = state.strategies.as_slice();
     portfolio.reset_daily_if_needed().await?;
     for s in strategies {
         portfolio.reset_strategy_daily_if_needed(&s.name).await?;
@@ -223,18 +217,17 @@ pub async fn bet_scan_cycle(
                         BetSide::Yes => "🟢 YES",
                         BetSide::No => "🔴 NO",
                     };
-                    notify_owner(
-                        notifier,
-                        &format!(
+                    state
+                        .broadcaster
+                        .notify_owner(&format!(
                             "🚫 *Correlation check blocked bet*\n\
                              {side} on _{question}_\n\
                              💬 _{reason}_",
                             side = side_emoji,
                             question = format::truncate(&signal.question, 60),
                             reason = decision.reason,
-                        ),
-                    )
-                    .await;
+                        ))
+                        .await;
                     continue;
                 }
 
@@ -343,7 +336,7 @@ pub async fn bet_scan_cycle(
                             max = strat.max_signals_per_day,
                             corr_reason = decision.reason,
                         );
-                        broadcast(notifier, portfolio, &msg).await;
+                        state.broadcaster.broadcast(&msg).await;
 
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
@@ -402,7 +395,7 @@ pub async fn bet_scan_cycle(
 
                 // Rejection details only logged, not sent to Telegram
 
-                notify_owner(notifier, &summary).await;
+                state.broadcaster.notify_owner(&summary).await;
             }
         }
         Err(e) => {
