@@ -1,15 +1,16 @@
 use anyhow::Result;
 
 use crate::data::models::{fetch_market_by_slug, fetch_yes_prices};
-use crate::format;
-use crate::live::broadcast;
 use crate::metrics;
 use crate::pricing::kelly::fractional_kelly;
 use crate::scanner::copy_trader::fetch_trader_username;
 use crate::signal::SignalSource;
 use crate::state::AppState;
 use crate::storage::portfolio::{BetSide, CopyRef, NewBet};
+use crate::telegram::routes::{Origin, Route};
+use polymarket_common::telegram::delivery;
 use polymarket_common::telegram::html;
+use polymarket_common::telegram::keyboard::Button;
 
 /// Default bankroll for a newly followed trader.
 pub const COPY_TRADER_STARTING_BANKROLL: f64 = 1000.0;
@@ -121,28 +122,25 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
                     .await
                 {
                     Ok(Some(r)) => {
-                        let side_emoji = match r.side {
-                            BetSide::Yes => "🟢 YES",
-                            BetSide::No => "🔴 NO",
-                        };
-                        let msg = format!(
-                            "👥 <b>Copy Exit</b>\n\
-                             📋 {question}\n\
-                             🎲 Side: <b>{side}</b> — {shares:.1} shares @ <code>{entry:.1}¢</code> → <code>{now:.1}¢</code>\n\
-                             👤 Trader: <code>{trader}</code> sold at <code>{sold:.1}¢</code>\n\
-                             💵 PnL: <code>€{pnl:+.2}</code>\n\
-                             💰 Trader bankroll: <code>€{bankroll:.2}</code>",
-                            question = html::i(&format::truncate(&r.question, 60)),
-                            side = side_emoji,
-                            shares = r.shares,
-                            entry = r.entry_price * 100.0,
-                            now = current_yes_price * 100.0,
-                            trader = html::escape(trader_name),
-                            sold = trade.price * 100.0,
-                            pnl = r.pnl,
-                            bankroll = r.bankroll,
+                        let extra = format!(
+                            "👤 Trader {} sold at <code>{:.1}¢</code>",
+                            html::escape(trader_name),
+                            trade.price * 100.0
                         );
-                        broadcast(state, &msg).await;
+                        let failed = delivery::deliver_close(
+                            &state.notifier,
+                            portfolio,
+                            state.notifier.bot_kind(),
+                            "copy_alert",
+                            &r,
+                            Some(bet.side.price_from_yes(current_yes_price)),
+                            Some(&extra),
+                            None,
+                        )
+                        .await;
+                        if !failed.is_empty() {
+                            let _ = state.fail_tx.send(failed);
+                        }
                         tracing::info!(
                             market = %gamma_id,
                             trader = %trader_name,
@@ -366,32 +364,43 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
             .await;
 
         match portfolio.place_copy_bet(&new_bet).await {
-            Ok(_bet_id) => {
+            Ok(bet_id) => {
                 let new_bankroll = portfolio.strategy_bankroll(&strategy_name).await?;
                 let open_count = portfolio.open_bets().await?.len();
                 metrics::record_bet(&strategy_name, SignalSource::CopyTrade.as_str(), bet_amount);
                 metrics::record_bankroll(&strategy_name, new_bankroll);
                 metrics::record_open_bets(open_count as u64);
 
-                // Get trader's record with us
-                let trader_record = portfolio.copy_trader_record(&strategy_name).await?;
-
-                let msg = crate::format::format_copy_bet(&crate::format::CopyBetNotif {
-                    question: &format::truncate(&market.question, 60),
-                    cost: bet_amount,
-                    shares,
-                    price_cents: slipped_price * 100.0,
-                    edge_pct: edge * 100.0,
-                    kelly_pct: kelly * 100.0,
-                    ml_info: "🤖 Model: not available in copy-trading-bot",
-                    trader_display: &trader_display,
-                    wins: trader_record.0,
-                    losses: trader_record.1,
-                    trader_pnl: trader_record.2,
-                    bankroll: new_bankroll,
-                    open: open_count,
-                });
-                broadcast(state, &msg).await;
+                let wallet = dt.trader_wallet.clone();
+                let trader_btn = format!("👤 {}", trader_display);
+                match delivery::broadcast_bet_alert(
+                    &state.notifier,
+                    portfolio,
+                    bet_id,
+                    "copy_alert",
+                    |_, _| {
+                        Some(vec![Button::cb(
+                            trader_btn.clone(),
+                            Route::Trader {
+                                wallet: wallet.clone(),
+                                from: Origin::Followed,
+                            }
+                            .to_data(),
+                        )])
+                    },
+                )
+                .await
+                {
+                    Ok(failed) if !failed.is_empty() => {
+                        let _ = state.fail_tx.send(failed);
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(
+                        err = format!("{e:#}"),
+                        bet_id,
+                        "Copy bet alert delivery failed"
+                    ),
+                }
                 bets_placed += 1;
             }
             Err(e) => {

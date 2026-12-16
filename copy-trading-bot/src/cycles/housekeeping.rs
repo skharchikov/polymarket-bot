@@ -2,10 +2,8 @@ use anyhow::{Context, Result};
 use std::time::Duration;
 
 use crate::data::models::GammaMarket;
-use crate::live::broadcast;
 use crate::state::AppState;
-use crate::storage::portfolio::BetSide;
-use polymarket_common::telegram::html;
+use polymarket_common::telegram::delivery;
 
 const GAMMA_API: &str = "https://gamma-api.polymarket.com";
 
@@ -19,36 +17,21 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
         match check_market_resolution(http, market_id).await {
             Ok(Some(yes_won)) => {
                 if let Some(r) = portfolio.resolve_bet(market_id, yes_won).await? {
-                    let emoji = if r.won { "✅" } else { "❌" };
                     let result_label = if r.won { "WON" } else { "LOST" };
-                    let side_emoji = match r.side {
-                        BetSide::Yes => "🟢 YES",
-                        BetSide::No => "🔴 NO",
-                    };
-                    let roi = bet_roi(r.pnl, r.cost, r.entry_fee);
-                    let msg = format!(
-                        "{emoji} <b>Copy Bet {result_label}</b> ({strat})\n\n\
-                         📋 {question}\n\
-                         🎲 Side: <b>{side}</b> — {shares:.1} shares @ <code>{price:.1}¢</code>\n\
-                         💵 Stake: <code>€{cost:.2}</code> → PnL: <code>€{pnl:+.2}</code> ({roi:+.0}%)\n\n\
-                         💰 Strategy bankroll: <code>€{bankroll:.2}</code>\n\
-                         📊 Strategy: {sw}W/{sl}L <code>€{sp:+.2}</code> | All: {wins}W/{losses}L <code>€{total_pnl:+.2}</code>",
-                        strat = html::escape(&r.strategy),
-                        question = html::i(&r.question),
-                        side = side_emoji,
-                        shares = r.shares,
-                        price = r.entry_price * 100.0,
-                        cost = r.cost,
-                        pnl = r.pnl,
-                        bankroll = r.bankroll,
-                        sw = r.strat_wins,
-                        sl = r.strat_losses,
-                        sp = r.strat_pnl,
-                        wins = r.total_wins,
-                        losses = r.total_losses,
-                        total_pnl = r.total_pnl,
-                    );
-                    broadcast(state, &msg).await;
+                    let failed = delivery::deliver_close(
+                        &state.notifier,
+                        portfolio,
+                        state.notifier.bot_kind(),
+                        "copy_alert",
+                        &r,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                    if !failed.is_empty() {
+                        let _ = state.fail_tx.send(failed);
+                    }
                     tracing::info!(
                         market = %market_id,
                         strategy = %r.strategy,
@@ -66,6 +49,12 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
         }
     }
 
+    match portfolio.prune_cards(60).await {
+        Ok(n) if n > 0 => tracing::info!(removed = n, "Pruned old telegram card ids"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(err = format!("{e:#}"), "Failed to prune card ids"),
+    }
+
     tracing::info!(
         open_copy_bets = open_ids.len(),
         "Copy housekeeping cycle complete"
@@ -80,13 +69,4 @@ async fn check_market_resolution(http: &reqwest::Client, market_id: &str) -> Res
     let market: GammaMarket = serde_json::from_str(&text)
         .with_context(|| format!("failed to parse market {market_id}"))?;
     Ok(market.resolved_yes())
-}
-
-fn bet_roi(pnl: f64, cost: f64, entry_fee: f64) -> f64 {
-    let total_invested = cost + entry_fee;
-    if total_invested > 0.0 {
-        pnl / total_invested * 100.0
-    } else {
-        0.0
-    }
 }

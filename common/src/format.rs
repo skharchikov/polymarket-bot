@@ -569,55 +569,6 @@ pub fn format_traders(traders: &[TraderRow]) -> String {
     lines.join("\n")
 }
 
-/// Data for a copy-trade bet notification.
-pub struct CopyBetNotif<'a> {
-    pub question: &'a str,
-    pub cost: f64,
-    pub shares: f64,
-    /// Price already multiplied by 100 (cents).
-    pub price_cents: f64,
-    /// Edge already multiplied by 100 (percent).
-    pub edge_pct: f64,
-    /// Kelly already multiplied by 100 (percent).
-    pub kelly_pct: f64,
-    pub ml_info: &'a str,
-    pub trader_display: &'a str,
-    pub wins: usize,
-    pub losses: usize,
-    pub trader_pnl: f64,
-    pub bankroll: f64,
-    pub open: usize,
-}
-
-/// Render the copy-trade bet notification message.
-pub fn format_copy_bet(n: &CopyBetNotif) -> String {
-    format!(
-        "👥 <b>Copy Trade</b>\n\
-         📋 {question}\n\
-         💸 <b>Bet: 🟢 YES</b>\n\
-         💵 Stake: <code>€{cost:.2}</code> ({shares:.1} shares @ <code>{price:.1}¢</code>)\n\
-         📈 Edge: +{edge:.1}% | Kelly: {kelly:.1}%\n\
-         {ml_info}\n\
-         👤 Trader: <code>{trader_display}</code>\n\
-         📊 Trader record: {wins}W/{losses}L ({pnl:+.2}€)\n\
-         💰 Trader bankroll: <code>€{bankroll:.2}</code>\n\
-         🔓 Open bets: {open}",
-        question = html::escape(n.question),
-        cost = n.cost,
-        shares = n.shares,
-        price = n.price_cents,
-        edge = n.edge_pct,
-        kelly = n.kelly_pct,
-        ml_info = html::escape(n.ml_info),
-        trader_display = html::escape(n.trader_display),
-        wins = n.wins,
-        losses = n.losses,
-        pnl = n.trader_pnl,
-        bankroll = n.bankroll,
-        open = n.open,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

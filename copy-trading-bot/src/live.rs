@@ -18,25 +18,6 @@ use polymarket_common::telegram::html;
 use polymarket_common::telegram::screen::Viewer;
 use polymarket_common::telegram::update::Update;
 
-/// Broadcast a message to the owner and all active subscribers.
-///
-/// Pure send: `notifier.broadcast` reports which chats permanently failed, and we
-/// enqueue those to the prune worker via `state.fail_tx`. No DB access here —
-/// subscriber-lifecycle is the worker's job ([`run_prune_worker`]).
-pub async fn broadcast(state: &AppState, message: &str) {
-    let subs = state
-        .portfolio
-        .telegram_subscribers(state.notifier.bot_kind())
-        .await
-        .unwrap_or_default();
-    let resp = state.notifier.broadcast(&subs, message).await;
-    if !resp.failed.is_empty() {
-        // Non-blocking enqueue; if the worker is gone the ids are simply
-        // re-detected on the next broadcast.
-        let _ = state.fail_tx.send(resp.failed);
-    }
-}
-
 /// Prune worker: drains permanently-failed chat_ids from the in-memory queue and
 /// deactivates them. Runs as its own task, fully separate from broadcasting.
 ///
