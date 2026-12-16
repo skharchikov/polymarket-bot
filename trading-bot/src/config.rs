@@ -1,5 +1,7 @@
 use confique::Config;
 
+use crate::rules::{GateParams, MarketFilterParams};
+
 #[derive(Debug, Config)]
 pub struct AppConfig {
     /// Postgres connection string.
@@ -178,6 +180,34 @@ pub struct AppConfig {
     #[config(env = "MIN_BET_PRICE", default = 0.15)]
     pub min_bet_price: f64,
 
+    // --- Signal gates (per path) ---
+    /// Model-first scan: min effective edge (edge × confidence).
+    #[config(env = "GATE_MODEL_MIN_EDGE", default = 0.02)]
+    pub gate_model_min_edge: f64,
+    /// Model-first scan: min confidence. (Kelly minimum is MIN_KELLY_SIZE.)
+    #[config(env = "GATE_MODEL_MIN_CONF", default = 0.25)]
+    pub gate_model_min_conf: f64,
+
+    /// News/LLM scan: min effective edge.
+    #[config(env = "GATE_NEWS_MIN_EDGE", default = 0.03)]
+    pub gate_news_min_edge: f64,
+    /// News/LLM scan: min Kelly fraction.
+    #[config(env = "GATE_NEWS_MIN_KELLY", default = 0.005)]
+    pub gate_news_min_kelly: f64,
+    /// News/LLM scan: min confidence.
+    #[config(env = "GATE_NEWS_MIN_CONF", default = 0.30)]
+    pub gate_news_min_conf: f64,
+
+    /// WebSocket alerts: min effective edge (strictest path).
+    #[config(env = "GATE_WS_MIN_EDGE", default = 0.05)]
+    pub gate_ws_min_edge: f64,
+    /// WebSocket alerts: min Kelly fraction.
+    #[config(env = "GATE_WS_MIN_KELLY", default = 0.01)]
+    pub gate_ws_min_kelly: f64,
+    /// WebSocket alerts: min confidence.
+    #[config(env = "GATE_WS_MIN_CONF", default = 0.40)]
+    pub gate_ws_min_conf: f64,
+
     /// ML model sidecar URL (Python ensemble server).
     /// When set, uses the full stacking ensemble instead of local XGBoost.
     #[config(env = "MODEL_SIDECAR_URL", default = "")]
@@ -191,6 +221,51 @@ pub struct AppConfig {
 impl AppConfig {
     pub fn load() -> Result<Self, confique::Error> {
         Self::builder().env().load()
+    }
+
+    /// Market eligibility thresholds shared by every bet path.
+    pub fn market_filter(&self) -> MarketFilterParams {
+        MarketFilterParams {
+            min_volume: self.min_volume,
+            max_days_to_expiry: self.max_days_to_expiry,
+            min_price: self.min_price,
+            max_price: self.max_price,
+            block_sports: self.block_sports,
+        }
+    }
+
+    /// Gate for model-first (XGBoost/sidecar) scan signals.
+    pub fn model_gate(&self) -> GateParams {
+        GateParams {
+            min_effective_edge: self.gate_model_min_edge,
+            min_kelly: self.min_kelly_size,
+            min_confidence: self.gate_model_min_conf,
+            block_yes: self.block_yes_side,
+            min_bet_price: self.min_bet_price,
+        }
+    }
+
+    /// Gate for news-first (LLM consensus) signals. YES is never blocked here:
+    /// ADR 009's YES block applies to XGBoost signals only.
+    pub fn news_gate(&self) -> GateParams {
+        GateParams {
+            min_effective_edge: self.gate_news_min_edge,
+            min_kelly: self.gate_news_min_kelly,
+            min_confidence: self.gate_news_min_conf,
+            block_yes: false,
+            min_bet_price: self.min_bet_price,
+        }
+    }
+
+    /// Gate for WebSocket-triggered (XGBoost) signals.
+    pub fn ws_gate(&self) -> GateParams {
+        GateParams {
+            min_effective_edge: self.gate_ws_min_edge,
+            min_kelly: self.gate_ws_min_kelly,
+            min_confidence: self.gate_ws_min_conf,
+            block_yes: self.block_yes_side,
+            min_bet_price: self.min_bet_price,
+        }
     }
 
     #[cfg(test)]
@@ -243,8 +318,94 @@ impl AppConfig {
             lr_damping: 0.5,
             min_kelly_size: 0.02,
             min_bet_price: 0.15,
+            gate_model_min_edge: 0.02,
+            gate_model_min_conf: 0.25,
+            gate_news_min_edge: 0.03,
+            gate_news_min_kelly: 0.005,
+            gate_news_min_conf: 0.30,
+            gate_ws_min_edge: 0.05,
+            gate_ws_min_kelly: 0.01,
+            gate_ws_min_conf: 0.40,
             model_sidecar_url: String::new(),
             metrics_port: 9000,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_gate_defaults() {
+        let cfg = AppConfig::test_default();
+        assert_eq!(
+            cfg.model_gate(),
+            GateParams {
+                min_effective_edge: 0.02,
+                min_kelly: 0.02,
+                min_confidence: 0.25,
+                block_yes: true,
+                min_bet_price: 0.15,
+            }
+        );
+    }
+
+    #[test]
+    fn news_gate_defaults() {
+        let cfg = AppConfig::test_default();
+        assert_eq!(
+            cfg.news_gate(),
+            GateParams {
+                min_effective_edge: 0.03,
+                min_kelly: 0.005,
+                min_confidence: 0.30,
+                block_yes: false,
+                min_bet_price: 0.15,
+            }
+        );
+    }
+
+    #[test]
+    fn ws_gate_defaults() {
+        let cfg = AppConfig::test_default();
+        assert_eq!(
+            cfg.ws_gate(),
+            GateParams {
+                min_effective_edge: 0.05,
+                min_kelly: 0.01,
+                min_confidence: 0.40,
+                block_yes: true,
+                min_bet_price: 0.15,
+            }
+        );
+    }
+
+    #[test]
+    fn gates_follow_shared_flags() {
+        let mut cfg = AppConfig::test_default();
+        cfg.block_yes_side = false;
+        cfg.min_bet_price = 0.20;
+        cfg.min_kelly_size = 0.03;
+        assert!(!cfg.model_gate().block_yes && !cfg.ws_gate().block_yes);
+        assert_eq!(cfg.model_gate().min_kelly, 0.03);
+        for g in [cfg.model_gate(), cfg.news_gate(), cfg.ws_gate()] {
+            assert_eq!(g.min_bet_price, 0.20);
+        }
+    }
+
+    #[test]
+    fn market_filter_from_cfg() {
+        let cfg = AppConfig::test_default();
+        assert_eq!(
+            cfg.market_filter(),
+            MarketFilterParams {
+                min_volume: 1000.0,
+                max_days_to_expiry: 14,
+                min_price: 0.03,
+                max_price: 0.97,
+                block_sports: true,
+            }
+        );
     }
 }
