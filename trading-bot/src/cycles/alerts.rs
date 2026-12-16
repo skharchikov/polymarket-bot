@@ -6,7 +6,7 @@ use tokio::sync::{RwLock, mpsc};
 
 use crate::config::AppConfig;
 use crate::format;
-use crate::live::broadcast;
+use crate::live::prune_unreachable;
 use crate::metrics;
 use crate::scanner::live::LiveScanner;
 use crate::scanner::ws::ActivityAlert;
@@ -14,7 +14,9 @@ use crate::storage::portfolio::{BetSide, NewBet};
 use crate::storage::postgres::PgPortfolio;
 use crate::strategy::StrategyProfile;
 use crate::telegram::notifier::TelegramNotifier;
-use polymarket_common::telegram::html;
+use polymarket_common::telegram::keyboard::{Button, Keyboard};
+use polymarket_common::telegram::screen::Screen;
+use polymarket_common::telegram::{delivery, html};
 
 pub async fn alert_loop(
     mut alert_rx: mpsc::Receiver<ActivityAlert>,
@@ -98,7 +100,21 @@ pub async fn alert_loop(
                 delta = delta_pct,
                 trade = trade_info,
             );
-            let _ = notifier.send(&msg).await;
+            let mut buttons = Vec::new();
+            if !bet.url.is_empty() {
+                buttons.push(Button::url("🔗 Polymarket", bet.url.clone()));
+            }
+            buttons.push(Button::cb("🎯 Bet card", format!("v1:bet:{}", bet.id)));
+            let screen = Screen {
+                text: msg,
+                keyboard: Keyboard::new().row(buttons),
+            };
+            if let Err(e) = notifier
+                .send_card(notifier.owner_chat_id(), &screen, None)
+                .await
+            {
+                tracing::warn!(err = %e, "Price-move alert failed");
+            }
             continue;
         }
 
@@ -140,10 +156,6 @@ pub async fn alert_loop(
                 let corr_decisions =
                     super::portfolio_correlation_check(&scanner, &portfolio, &corr_candidates)
                         .await;
-                let corr_reason = corr_decisions
-                    .first()
-                    .map(|d| d.reason.clone())
-                    .unwrap_or_default();
                 if let Some(decision) = corr_decisions.first()
                     && !decision.keep
                 {
@@ -240,34 +252,27 @@ pub async fn alert_loop(
                         .await;
 
                     match portfolio.place_bet(&new_bet).await {
-                        Ok(_) => {
+                        Ok(bet_id) => {
                             last_ws_bet = std::time::Instant::now();
                             ws_bets_today += 1;
-                            let new_bankroll = portfolio
-                                .strategy_bankroll(&strat.name)
-                                .await
-                                .unwrap_or(0.0);
-                            let side_emoji = match signal.side {
-                                BetSide::Yes => "🟢 YES",
-                                BetSide::No => "🔴 NO",
-                            };
-                            let msg = format!(
-                                "⚡ <b>WS-Triggered Bet</b> ({label} {strat_name})\n\
-                                 {signal_msg}\n\n\
-                                 💸 Bet: <b>{side}</b> <code>€{cost:.2}</code> ({shares:.1} shares @ <code>{price:.1}¢</code>)\n\
-                                 💰 Strategy bankroll: <code>€{bankroll:.2}</code>\n\
-                                 ✅ {corr_reason}",
-                                label = strat.label(),
-                                strat_name = html::escape(&strat.name),
-                                side = side_emoji,
-                                signal_msg = signal.to_telegram_message(),
-                                cost = raw_bet,
-                                shares = shares,
-                                price = slipped_price * 100.0,
-                                bankroll = new_bankroll,
-                                corr_reason = html::i(&format!("Correlation: {corr_reason}")),
-                            );
-                            broadcast(&notifier, &portfolio, &msg).await;
+                            match delivery::broadcast_bet_alert(
+                                &notifier,
+                                &portfolio,
+                                bet_id,
+                                "bet_alert",
+                                |_, _| None,
+                            )
+                            .await
+                            {
+                                Ok(failed) => {
+                                    prune_unreachable(&notifier, &portfolio, &failed).await
+                                }
+                                Err(e) => tracing::warn!(
+                                    err = format!("{e:#}"),
+                                    bet_id,
+                                    "WS bet alert delivery failed"
+                                ),
+                            }
                             break;
                         }
                         Err(e) => {

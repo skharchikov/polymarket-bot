@@ -19,7 +19,6 @@ use crate::model::sidecar::SidecarClient;
 use crate::rules::{GateInput, MarketReject, SkipSet, check_market, gate};
 use crate::storage::portfolio::{BetContext, BetSide};
 use crate::storage::postgres::RejectedSignal;
-use polymarket_common::telegram::html;
 
 use super::news::{NewsAggregator, NewsItem, NewsMatch, dedup_news};
 
@@ -30,6 +29,7 @@ const CLOB_API: &str = "https://clob.polymarket.com";
 pub enum SignalSource {
     XgBoost,
     LlmConsensus,
+    #[allow(dead_code)] // no longer read by the alert card; kept for source parity
     CopyTrade,
 }
 
@@ -44,6 +44,7 @@ impl SignalSource {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // volume/combined_lr/news_matched_count fed the old alert text
 pub struct Signal {
     pub market_id: String,
     pub question: String,
@@ -75,67 +76,6 @@ pub struct Signal {
 }
 
 impl Signal {
-    pub fn to_telegram_message(&self) -> String {
-        let (emoji, side_label) = match self.side {
-            BetSide::Yes => ("\u{1f7e2}", "YES"),
-            BetSide::No => ("\u{1f534}", "NO"),
-        };
-
-        let source_tag = match self.source {
-            SignalSource::XgBoost => "\u{1f916} XGBoost",
-            SignalSource::LlmConsensus => "\u{1f9e0} LLM",
-            SignalSource::CopyTrade => "\u{1f465} CopyTrade",
-        };
-
-        // Format reasoning block based on source
-        let reasoning_block =
-            if self.source == SignalSource::XgBoost || self.source == SignalSource::CopyTrade {
-                format!(
-                    "\n\u{1f916} <i>Model: {:.1}% vs market {:.1}%</i>",
-                    self.estimated_prob * 100.0,
-                    self.prior * 100.0
-                )
-            } else {
-                let reasoning_lines: Vec<&str> = self.reasoning.split(" | ").collect();
-                if reasoning_lines.len() > 1 {
-                    let mut block = String::from("\n\u{1f9e0} <b>Bayesian Agents:</b>\n");
-                    for line in &reasoning_lines {
-                        block.push_str(&format!("  \u{2022} {}\n", html::i(line)));
-                    }
-                    block
-                } else {
-                    format!("\n\u{1f4a1} {}", html::i(&self.reasoning))
-                }
-            };
-
-        format!(
-            "{emoji} <b>{side_label} Signal</b> ({source})\n\n\
-             \u{1f4cb} {question_link}\n\n\
-             \u{1f4b0} Market price: <code>{price:.1}\u{00a2}</code>\n\
-             \u{1f9ea} Estimate: <code>{prior:.1}%</code> \u{2192} <code>{posterior:.1}%</code> (LR=<code>{lr:.2}</code>)\n\
-             \u{1f4ca} Edge: <code>+{edge:.1}%</code>\n\
-             \u{1f512} Confidence: <code>{conf:.0}%</code>\n\
-             \u{1f4d0} Kelly size: <code>{kelly:.1}%</code> of bankroll\n\
-             \u{1f4a7} Volume: <code>${vol:.0}</code>\n\
-             \u{1f4f0} News matched: {news_count} articles\n\
-             \u{23f0} Expires: {end}\
-             {reasoning}",
-            source = source_tag,
-            question_link = html::link(&self.question, &self.polymarket_url),
-            price = self.current_price * 100.0,
-            prior = self.prior * 100.0,
-            posterior = self.estimated_prob * 100.0,
-            lr = self.combined_lr,
-            edge = self.edge * 100.0,
-            conf = self.confidence * 100.0,
-            kelly = self.kelly_size * 100.0,
-            vol = self.volume,
-            news_count = self.news_matched_count,
-            end = html::escape(self.end_date.as_deref().unwrap_or("N/A")),
-            reasoning = reasoning_block,
-        )
-    }
-
     pub fn score(&self) -> f64 {
         self.edge * self.confidence * self.kelly_size
     }
@@ -2128,40 +2068,6 @@ mod tests {
         };
         let expected = 0.20 * 0.80 * 0.10;
         assert!((signal.score() - expected).abs() < 1e-9);
-    }
-
-    // --- Signal::to_telegram_message ---
-
-    #[test]
-    fn test_telegram_message_is_html_and_escaped() {
-        let signal = Signal {
-            market_id: "test".into(),
-            question: "Will <X> & _Y_ win?".into(),
-            side: BetSide::Yes,
-            current_price: 0.50,
-            estimated_prob: 0.70,
-            confidence: 0.80,
-            edge: 0.20,
-            kelly_size: 0.10,
-            reasoning: "a<b | c & d".into(),
-            end_date: None,
-            volume: 1000.0,
-            polymarket_url: "https://polymarket.com/event/x".into(),
-            prior: 0.50,
-            combined_lr: 2.33,
-            news_matched_count: 3,
-            source: SignalSource::LlmConsensus,
-            days_to_expiry: 7.0,
-            event_slug: None,
-            context: BetContext::default(),
-            features: None,
-        };
-        let msg = signal.to_telegram_message();
-        assert!(msg.contains("Will &lt;X&gt; &amp; _Y_ win?"), "{msg}");
-        assert!(msg.contains("<b>"), "{msg}");
-        assert!(msg.contains("a&lt;b"), "{msg}");
-        assert!(!msg.contains('*'), "{msg}");
-        assert!(!msg.contains('`'), "{msg}");
     }
 
     // --- parse edge cases ---

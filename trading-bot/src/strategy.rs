@@ -136,16 +136,6 @@ pub fn strategy_label(name: &str) -> &'static str {
     }
 }
 
-/// Get emoji icon for a signal source name.
-pub fn source_icon(source: &str) -> &'static str {
-    match source {
-        "xgboost" => "🤖",
-        "llm_consensus" => "🧠",
-        "copy_trade" => "👥",
-        _ => "📊",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

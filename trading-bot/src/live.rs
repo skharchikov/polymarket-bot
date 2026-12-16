@@ -51,22 +51,8 @@ pub struct ScanStats {
     pub signals_found: AtomicU64,
 }
 
-/// Broadcast a message to the owner and all active subscribers.
-///
-/// Sending and subscriber-lifecycle are separate concerns: `notifier.broadcast`
-/// only sends (and reports which chats are permanently gone); cleanup is
-/// delegated to [`prune_unreachable`], not done inline here.
-pub async fn broadcast(notifier: &TelegramNotifier, portfolio: &PgPortfolio, message: &str) {
-    let subs = portfolio
-        .telegram_subscribers(notifier.bot_kind())
-        .await
-        .unwrap_or_default();
-    let resp = notifier.broadcast(&subs, message).await;
-    prune_unreachable(notifier, portfolio, &resp.failed).await;
-}
-
 /// Deactivate subscribers that permanently failed delivery (blocked / chat not
-/// found). Separate from [`broadcast`] so subscriber lifecycle is its own unit.
+/// found). Kept separate from sending so subscriber lifecycle is its own unit.
 pub async fn prune_unreachable(
     notifier: &TelegramNotifier,
     portfolio: &PgPortfolio,

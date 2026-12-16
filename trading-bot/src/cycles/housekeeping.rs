@@ -2,14 +2,15 @@ use anyhow::Result;
 use std::time::Duration;
 
 use crate::format;
-use crate::live::{broadcast, random_victory_gif};
+use crate::live::{prune_unreachable, random_victory_gif};
 use crate::metrics;
 use crate::scanner::live::LiveScanner;
 use crate::storage::portfolio::BetSide;
 use crate::storage::postgres::PgPortfolio;
-use crate::strategy;
 use crate::telegram::notifier::TelegramNotifier;
-use polymarket_common::telegram::html;
+use polymarket_common::telegram::keyboard::{Button, Keyboard};
+use polymarket_common::telegram::screen::Screen;
+use polymarket_common::telegram::{delivery, html};
 
 pub async fn housekeeping_cycle(
     portfolio: &PgPortfolio,
@@ -32,49 +33,21 @@ pub async fn housekeeping_cycle(
                     tracing::warn!(err = format!("{e:#}"), "Failed to resolve LLM estimates");
                 }
                 if let Some(r) = portfolio.resolve_bet(market_id, yes_won).await? {
-                    let emoji = if r.won { "✅" } else { "❌" };
                     let result_label = if r.won { "WON" } else { "LOST" };
-                    let roi = bet_roi(r.pnl, r.cost, r.entry_fee);
-                    let strat_label = strategy::strategy_label(&r.strategy);
-                    let src_icon = strategy::source_icon(&r.source);
-                    let side_emoji = match r.side {
-                        BetSide::Yes => "🟢 YES",
-                        BetSide::No => "🔴 NO",
-                    };
-                    let msg = format!(
-                        "{emoji} <b>Bet {result_label}</b> ({strat_label} {strat})\n\n\
-                         📋 {question}\n\
-                         🎲 Side: <b>{side}</b> — {shares:.1} shares @ <code>{price:.1}¢</code>\n\
-                         {src_icon} Edge: <code>+{edge:.1}%</code> | Conf: <code>{conf:.0}%</code>\n\
-                         💵 Stake: <code>€{cost:.2}</code> → PnL: <code>€{pnl:+.2}</code> ({roi:+.0}%)\n\n\
-                         💰 Strategy bankroll: <code>€{bankroll:.2}</code>\n\
-                         📊 Strategy: {sw}W/{sl}L <code>€{sp:+.2}</code> | All: {wins}W/{losses}L <code>€{total_pnl:+.2}</code>",
-                        strat = html::escape(&r.strategy),
-                        question = html::i(&r.question),
-                        side = side_emoji,
-                        shares = r.shares,
-                        price = r.entry_price * 100.0,
-                        edge = r.edge * 100.0,
-                        conf = r.confidence * 100.0,
-                        cost = r.cost,
-                        pnl = r.pnl,
-                        bankroll = r.bankroll,
-                        sw = r.strat_wins,
-                        sl = r.strat_losses,
-                        sp = r.strat_pnl,
-                        wins = r.total_wins,
-                        losses = r.total_losses,
-                        total_pnl = r.total_pnl,
-                    );
-                    broadcast(notifier, portfolio, &msg).await;
-                    if r.won && r.cost > 0.0 && r.pnl / r.cost >= 1.5 {
-                        let gif = random_victory_gif();
-                        let subs = portfolio
-                            .telegram_subscribers(notifier.bot_kind())
-                            .await
-                            .unwrap_or_default();
-                        notifier.broadcast_animation(&subs, gif).await;
-                    }
+                    let gif =
+                        (r.won && r.cost > 0.0 && r.pnl / r.cost >= 1.5).then(random_victory_gif);
+                    let failed = delivery::deliver_close(
+                        notifier,
+                        portfolio,
+                        notifier.bot_kind(),
+                        "bet_alert",
+                        &r,
+                        None,
+                        None,
+                        gif,
+                    )
+                    .await;
+                    prune_unreachable(notifier, portfolio, &failed).await;
                     metrics::record_resolution(&r.strategy, r.won, r.pnl);
                     metrics::record_bankroll(&r.strategy, r.bankroll);
                     tracing::info!(
@@ -103,7 +76,24 @@ pub async fn housekeeping_cycle(
     if portfolio.should_send_daily_report().await? && has_bets {
         portfolio.take_snapshot().await?;
         let report = portfolio.daily_summary().await?;
-        broadcast(notifier, portfolio, &report).await;
+        let subs = portfolio
+            .telegram_subscribers(notifier.bot_kind())
+            .await
+            .unwrap_or_default();
+        let screen = Screen {
+            text: report,
+            keyboard: Keyboard::new().row(vec![
+                Button::cb("🎯 Open bets", "v1:open:0"),
+                Button::cb("📊 Portfolio", "v1:pf"),
+            ]),
+        };
+        let resp = notifier.broadcast_card(&subs, |_| screen.clone()).await;
+        prune_unreachable(notifier, portfolio, &resp.failed).await;
+        match portfolio.prune_cards(60).await {
+            Ok(n) if n > 0 => tracing::info!(removed = n, "Pruned old telegram card ids"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(err = format!("{e:#}"), "Failed to prune card ids"),
+        }
         portfolio.mark_daily_report_sent().await?;
         tracing::info!("Daily report sent");
     }
@@ -194,36 +184,19 @@ pub async fn housekeeping_cycle(
             if let Some(reason) = exit_reason {
                 match portfolio.early_exit(bet.id, current, &reason).await {
                     Ok(Some(r)) => {
-                        let strat_label = strategy::strategy_label(&r.strategy);
-                        let side_emoji = match r.side {
-                            BetSide::Yes => "🟢 YES",
-                            BetSide::No => "🔴 NO",
-                        };
-                        let msg = format!(
-                            "🚨 <b>Early Exit</b> ({strat_label} {strat})\n\n\
-                             📋 {question}\n\
-                             🎲 Side: <b>{side}</b> — {shares:.1} shares @ <code>{entry:.1}¢</code> → <code>{now:.1}¢</code>\n\
-                             💡 Reason: {reason_html}\n\
-                             💵 PnL: <code>€{pnl:+.2}</code>\n\n\
-                             💰 Strategy bankroll: <code>€{bankroll:.2}</code>\n\
-                             📊 Strategy: {sw}W/{sl}L <code>€{sp:+.2}</code> | All: {wins}W/{losses}L <code>€{total_pnl:+.2}</code>",
-                            strat = html::escape(&r.strategy),
-                            question = html::i(&r.question),
-                            reason_html = html::escape(&reason),
-                            side = side_emoji,
-                            shares = r.shares,
-                            entry = r.entry_price * 100.0,
-                            now = current * 100.0,
-                            pnl = r.pnl,
-                            bankroll = r.bankroll,
-                            sw = r.strat_wins,
-                            sl = r.strat_losses,
-                            sp = r.strat_pnl,
-                            wins = r.total_wins,
-                            losses = r.total_losses,
-                            total_pnl = r.total_pnl,
-                        );
-                        broadcast(notifier, portfolio, &msg).await;
+                        let extra = format!("💡 Reason: {}", html::escape(&reason));
+                        let failed = delivery::deliver_close(
+                            notifier,
+                            portfolio,
+                            notifier.bot_kind(),
+                            "bet_alert",
+                            &r,
+                            Some(bet.side.price_from_yes(current)),
+                            Some(&extra),
+                            None,
+                        )
+                        .await;
+                        prune_unreachable(notifier, portfolio, &failed).await;
                         tracing::info!(
                             market = %bet.question,
                             strategy = %r.strategy,
@@ -261,6 +234,7 @@ pub async fn housekeeping_cycle(
     Ok(())
 }
 
+#[cfg(test)]
 fn bet_roi(pnl: f64, cost: f64, entry_fee: f64) -> f64 {
     let total_invested = cost + entry_fee;
     if total_invested > 0.0 {

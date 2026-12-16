@@ -5,14 +5,14 @@ use std::time::Duration;
 
 use crate::config::AppConfig;
 use crate::format;
-use crate::live::{ScanStats, broadcast, notify_owner};
+use crate::live::{ScanStats, notify_owner, prune_unreachable};
 use crate::metrics;
 use crate::scanner::live::{LiveScanner, Signal};
 use crate::storage::portfolio::{BetSide, NewBet};
 use crate::storage::postgres::PgPortfolio;
 use crate::strategy::StrategyProfile;
 use crate::telegram::notifier::TelegramNotifier;
-use polymarket_common::telegram::html;
+use polymarket_common::telegram::{delivery, html};
 
 struct PendingBet<'a> {
     signal: &'a Signal,
@@ -278,10 +278,9 @@ pub async fn bet_scan_cycle(
                     .await;
 
                 match portfolio.place_bet(&new_bet).await {
-                    Ok(_bet_id) => {
+                    Ok(bet_id) => {
                         let new_strat_bankroll = portfolio.strategy_bankroll(&strat.name).await?;
                         let open_count = portfolio.open_bets().await?.len();
-                        let strat_signals = portfolio.strategy_signals_today(&strat.name).await?;
                         metrics::record_bet(&strat.name, signal.source.as_str(), pb.bet_amount);
                         metrics::record_bankroll(&strat.name, new_strat_bankroll);
                         metrics::record_open_bets(open_count as u64);
@@ -302,49 +301,22 @@ pub async fn bet_scan_cycle(
                             pb.bet_amount,
                         ));
 
-                        let news_section = if !signal.context.news_headlines.is_empty() {
-                            let headlines: Vec<String> = signal
-                                .context
-                                .news_headlines
-                                .iter()
-                                .take(3)
-                                .map(|h| format!("  • {}", html::i(&format::truncate(h, 80))))
-                                .collect();
-                            format!("\n📰 <b>Triggered by:</b>\n{}\n", headlines.join("\n"))
-                        } else {
-                            String::new()
-                        };
-
-                        let side_emoji = match signal.side {
-                            BetSide::Yes => "🟢 YES",
-                            BetSide::No => "🔴 NO",
-                        };
-                        let msg = format!(
-                            "{label} <b>{strat_name}</b>\n\
-                             {signal_msg}\n\
-                             {news}\n\
-                             💸 <b>Bet: {side}</b>\n\
-                             💵 Stake: <code>€{cost:.2}</code> ({shares:.1} shares @ <code>{price:.1}¢</code>)\n\
-                             🏷 Fees: <code>€{fee:.2}</code> (slippage + trading)\n\
-                             💰 Strategy bankroll: <code>€{bankroll:.2}</code>\n\
-                             📊 Open bets: {open} | Strategy signals: {today}/{max}\n\
-                             ✅ {corr_reason}",
-                            label = strat.label(),
-                            strat_name = html::escape(&strat.name),
-                            signal_msg = signal.to_telegram_message(),
-                            news = news_section,
-                            side = side_emoji,
-                            cost = pb.bet_amount,
-                            shares = pb.shares,
-                            price = pb.slipped_price * 100.0,
-                            fee = pb.fee,
-                            bankroll = new_strat_bankroll,
-                            open = open_count,
-                            today = strat_signals,
-                            max = strat.max_signals_per_day,
-                            corr_reason = html::i(&format!("Correlation: {}", decision.reason)),
-                        );
-                        broadcast(notifier, portfolio, &msg).await;
+                        match delivery::broadcast_bet_alert(
+                            notifier,
+                            portfolio,
+                            bet_id,
+                            "bet_alert",
+                            |_, _| None,
+                        )
+                        .await
+                        {
+                            Ok(failed) => prune_unreachable(notifier, portfolio, &failed).await,
+                            Err(e) => tracing::warn!(
+                                err = format!("{e:#}"),
+                                bet_id,
+                                "Bet alert delivery failed"
+                            ),
+                        }
 
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
