@@ -13,7 +13,9 @@ use crate::scanner::leaderboard_cache::{LEADERBOARD_TTL, LeaderboardCache};
 use crate::state::AppState;
 use crate::storage::postgres::PgPortfolio;
 use crate::telegram::notifier::{BotKind, TelegramNotifier};
+use crate::telegram::screens::ScreenCtx;
 use polymarket_common::telegram::html;
+use polymarket_common::telegram::screen::Viewer;
 use polymarket_common::telegram::update::Update;
 
 /// Broadcast a message to the owner and all active subscribers.
@@ -194,6 +196,38 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
                                 chat_id = chat_id.as_str(),
                                 "Handling Telegram command"
                             );
+                            if let Some(route) = crate::telegram::commands::command_route(&cmd) {
+                                let viewer = Viewer {
+                                    is_owner: state.notifier.is_owner(&chat_id),
+                                    chat_id: chat_id.clone(),
+                                };
+                                let ctx = ScreenCtx { state: &state };
+                                match crate::telegram::screens::render(&route, &viewer, &ctx).await
+                                {
+                                    Ok(screen) => {
+                                        if let Err(e) =
+                                            state.notifier.send_card(&chat_id, &screen, None).await
+                                        {
+                                            tracing::warn!(
+                                                err = format!("{e:#}"),
+                                                chat_id = chat_id.as_str(),
+                                                "Failed to send command card"
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            err = format!("{e:#}"),
+                                            "Failed to render command screen"
+                                        );
+                                        let _ = state
+                                            .notifier
+                                            .send_to(&chat_id, "⚠️ Something went wrong")
+                                            .await;
+                                    }
+                                }
+                                return;
+                            }
                             let reply = crate::telegram::commands::handle_command(
                                 &cmd,
                                 &chat_id,
@@ -211,18 +245,22 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
                                 );
                             }
                         }
-                        Update::Tap { callback_id, .. } => {
-                            // Real routing arrives with the screens; answer so the spinner stops.
-                            if let Err(e) = state
-                                .notifier
-                                .answer_callback(
-                                    &callback_id,
-                                    Some("This button is outdated — /start"),
-                                )
-                                .await
-                            {
-                                tracing::warn!(err = format!("{e:#}"), "Failed to answer callback");
-                            }
+                        Update::Tap {
+                            callback_id,
+                            chat_id,
+                            from_id,
+                            message_id,
+                            data,
+                        } => {
+                            crate::telegram::commands::handle_tap(
+                                &state,
+                                &callback_id,
+                                &chat_id,
+                                &from_id,
+                                message_id,
+                                &data,
+                            )
+                            .await;
                         }
                     }
                 });

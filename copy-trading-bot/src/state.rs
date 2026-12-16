@@ -22,7 +22,6 @@ pub struct AppState {
     pub cfg: Arc<CopyTradingConfig>,
     pub http: reqwest::Client,
     /// Short-TTL leaderboard cache (interior mutability; shared via the `Arc<AppState>`).
-    #[allow(dead_code)] // read by the leaderboard screens (Task 11)
     pub leaderboard: LeaderboardCache,
     /// Producer end of the in-memory prune queue: permanently-failed chat_ids
     /// from broadcasts are pushed here for the prune worker to deactivate.

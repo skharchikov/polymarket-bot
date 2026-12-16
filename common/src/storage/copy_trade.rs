@@ -288,6 +288,11 @@ impl PgPortfolio {
         Ok(crate::format::format_copy_stats(&data))
     }
 
+    /// Per-trader W/L, PnL, bankroll and open-copy counts for all active traders.
+    pub async fn trader_rows(&self) -> Result<Vec<crate::format::TraderRow>> {
+        Ok(self.collect_trader_rows().await?.0)
+    }
+
     /// Build a summary of followed traders for the /traders command.
     pub async fn traders_summary(&self) -> Result<String> {
         let (rows, _) = self.collect_trader_rows().await?;

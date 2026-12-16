@@ -6,9 +6,6 @@
 //! don't serialize each other; concurrent misses for one period may both
 //! fetch, which is harmless.
 
-// Consumed by the tappable leaderboard screens (Task 11); remove then.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;

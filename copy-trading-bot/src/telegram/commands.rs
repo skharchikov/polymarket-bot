@@ -1,12 +1,134 @@
 //! Telegram command dispatch for the copy-trading bot.
 
+use super::routes::Route;
+use super::screens::{BetMissing, ScreenCtx, render};
 use crate::cycles::copy_trade::COPY_TRADER_STARTING_BANKROLL;
 use crate::scanner::copy_trader::{
     fetch_leaderboard, fetch_trader_stats, fetch_trader_username, format_multi_leaderboard,
     refresh_followed_trader_stats,
 };
+use crate::scanner::leaderboard_cache::Period;
 use crate::state::AppState;
 use polymarket_common::telegram::html;
+use polymarket_common::telegram::screen::Viewer;
+
+/// Map a typed command to the screen it opens; `None` for commands that stay text.
+pub fn command_route(cmd: &str) -> Option<Route> {
+    match cmd {
+        "start" | "help" => Some(Route::Home),
+        "stats" => Some(Route::Stats),
+        "copy" => Some(Route::Copies { page: 0 }),
+        "traders" => Some(Route::Traders),
+        "leaderboard" => Some(Route::Leaderboard(Period::Day)),
+        _ => None,
+    }
+}
+
+/// Owner gate for a tapped route: `Err(toast)` when a non-owner taps an owner-only route.
+pub fn gate(route: &Route, is_owner: bool) -> Result<(), &'static str> {
+    if route.is_owner_only() && !is_owner {
+        Err("🔒 Owner only")
+    } else {
+        Ok(())
+    }
+}
+
+const OUTDATED: &str = "This button is outdated — /start";
+const FAILED: &str = "⚠️ Something went wrong";
+const TOAST_MAX: usize = 200;
+
+/// Plain-text form of an HTML line for a toast: tags removed, entities decoded, capped.
+pub fn strip_tags(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&");
+    out.chars().take(TOAST_MAX).collect()
+}
+
+async fn toast(
+    notifier: &crate::telegram::notifier::TelegramNotifier,
+    id: &str,
+    text: Option<&str>,
+) {
+    if let Err(e) = notifier.answer_callback(id, text).await {
+        tracing::warn!(err = format!("{e:#}"), "Failed to answer callback");
+    }
+}
+
+/// Handle one button tap: parse, gate owner routes, re-render the message in place.
+pub async fn handle_tap(
+    state: &AppState,
+    callback_id: &str,
+    chat_id: &str,
+    from_id: &str,
+    message_id: i64,
+    data: &str,
+) {
+    let notifier = state.notifier.as_ref();
+    let Some(route) = Route::parse(data) else {
+        return toast(notifier, callback_id, Some(OUTDATED)).await;
+    };
+    let is_owner = notifier.is_owner_tap(chat_id, from_id);
+    if let Err(msg) = gate(&route, is_owner) {
+        return toast(notifier, callback_id, Some(msg)).await;
+    }
+    // Owner-only state changes happen here, then the trader card is rendered.
+    let mut done_toast: Option<String> = None;
+    match &route {
+        Route::Follow { wallet, .. } => match follow_trader(state, wallet).await {
+            Ok(msg) => done_toast = Some(strip_tags(&msg)),
+            Err(e) => {
+                tracing::warn!(err = format!("{e:#}"), "Follow from tap failed");
+                return toast(notifier, callback_id, Some(FAILED)).await;
+            }
+        },
+        Route::Unfollow {
+            wallet,
+            confirm: true,
+            ..
+        } => match unfollow_trader(state, wallet).await {
+            Ok(msg) => done_toast = Some(strip_tags(&msg)),
+            Err(e) => {
+                tracing::warn!(err = format!("{e:#}"), "Unfollow from tap failed");
+                return toast(notifier, callback_id, Some(FAILED)).await;
+            }
+        },
+        _ => {}
+    }
+    let viewer = Viewer {
+        chat_id: chat_id.to_string(),
+        is_owner,
+    };
+    let ctx = ScreenCtx { state };
+    match render(&route, &viewer, &ctx).await {
+        Ok(screen) => {
+            if let Err(e) = notifier.edit_card(chat_id, message_id, &screen).await {
+                tracing::warn!(err = format!("{e:#}"), "Failed to edit card on tap");
+                return toast(notifier, callback_id, Some(FAILED)).await;
+            }
+            toast(notifier, callback_id, done_toast.as_deref()).await;
+        }
+        Err(e) if e.is::<BetMissing>() => {
+            toast(notifier, callback_id, Some("This bet no longer exists")).await;
+        }
+        Err(e) => {
+            tracing::warn!(err = format!("{e:#}"), "Failed to render screen");
+            toast(notifier, callback_id, Some(FAILED)).await;
+        }
+    }
+}
 
 /// Dispatch a single Telegram command and return the reply string.
 pub async fn handle_command(
@@ -147,7 +269,7 @@ pub async fn handle_command(
 }
 
 /// First 8 characters of a wallet (char-safe: never splits a UTF-8 sequence).
-fn short_wallet(wallet: &str) -> &str {
+pub(super) fn short_wallet(wallet: &str) -> &str {
     wallet
         .char_indices()
         .nth(8)
@@ -226,7 +348,45 @@ pub async fn unfollow_trader(state: &AppState, wallet: &str) -> anyhow::Result<S
 
 #[cfg(test)]
 mod tests {
-    use super::short_wallet;
+    use super::*;
+
+    #[test]
+    fn commands_map_to_routes() {
+        assert_eq!(command_route("start"), Some(Route::Home));
+        assert_eq!(command_route("help"), Some(Route::Home));
+        assert_eq!(command_route("stats"), Some(Route::Stats));
+        assert_eq!(command_route("copy"), Some(Route::Copies { page: 0 }));
+        assert_eq!(command_route("traders"), Some(Route::Traders));
+        assert_eq!(
+            command_route("leaderboard"),
+            Some(Route::Leaderboard(Period::Day))
+        );
+        assert_eq!(command_route("follow"), None);
+        assert_eq!(command_route("unfollow"), None);
+        assert_eq!(command_route("subscribers"), None);
+    }
+
+    #[test]
+    fn gate_refuses_non_owner_on_owner_routes() {
+        let forged = Route::parse("v1:fo:0xabc:f").unwrap();
+        assert_eq!(gate(&forged, false), Err("🔒 Owner only"));
+        assert_eq!(gate(&forged, true), Ok(()));
+        let uf = Route::parse("v1:uf:0xabc:f:c").unwrap();
+        assert_eq!(gate(&uf, false), Err("🔒 Owner only"));
+        assert_eq!(gate(&Route::Admin, false), Err("🔒 Owner only"));
+        assert_eq!(gate(&Route::Home, false), Ok(()));
+    }
+
+    #[test]
+    fn strip_tags_makes_plain_toast() {
+        assert_eq!(
+            strip_tags(
+                "✅ Now following <b>A&amp;B</b> (<code>0x1234...</code>)\n💰 Bankroll: €100"
+            ),
+            "✅ Now following A&B (0x1234...)\n💰 Bankroll: €100"
+        );
+        assert_eq!(strip_tags(&"x".repeat(300)).chars().count(), 200);
+    }
 
     #[test]
     fn short_wallet_is_char_safe() {
