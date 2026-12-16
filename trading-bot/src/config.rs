@@ -107,45 +107,12 @@ pub struct AppConfig {
     #[config(env = "STRATEGY_BANKROLL", default = 300.0)]
     pub strategy_bankroll: f64,
 
-    /// Active strategies (comma-separated: aggressive,balanced,conservative).
+    /// Active strategies (comma-separated names from `strategy::PRESETS`).
     #[config(env = "STRATEGIES", default = "aggressive,balanced,conservative")]
     pub strategies: String,
 
-    // --- Strategy: aggressive ---
-    #[config(env = "AGGRESSIVE_KELLY_FRACTION", default = 0.50)]
-    pub aggressive_kelly_fraction: f64,
-    #[config(env = "AGGRESSIVE_MIN_EDGE", default = 0.05)]
-    pub aggressive_min_edge: f64,
-    #[config(env = "AGGRESSIVE_MIN_CONFIDENCE", default = 0.40)]
-    pub aggressive_min_confidence: f64,
-    #[config(env = "AGGRESSIVE_MAX_SIGNALS", default = 10)]
-    pub aggressive_max_signals: usize,
-    #[config(env = "AGGRESSIVE_MIN_BET", default = 5.0)]
-    pub aggressive_min_bet: f64,
-
-    // --- Strategy: balanced ---
-    #[config(env = "BALANCED_KELLY_FRACTION", default = 0.25)]
-    pub balanced_kelly_fraction: f64,
-    #[config(env = "BALANCED_MIN_EDGE", default = 0.06)]
-    pub balanced_min_edge: f64,
-    #[config(env = "BALANCED_MIN_CONFIDENCE", default = 0.40)]
-    pub balanced_min_confidence: f64,
-    #[config(env = "BALANCED_MAX_SIGNALS", default = 5)]
-    pub balanced_max_signals: usize,
-    #[config(env = "BALANCED_MIN_BET", default = 5.0)]
-    pub balanced_min_bet: f64,
-
-    // --- Strategy: conservative ---
-    #[config(env = "CONSERVATIVE_KELLY_FRACTION", default = 0.15)]
-    pub conservative_kelly_fraction: f64,
-    #[config(env = "CONSERVATIVE_MIN_EDGE", default = 0.08)]
-    pub conservative_min_edge: f64,
-    #[config(env = "CONSERVATIVE_MIN_CONFIDENCE", default = 0.50)]
-    pub conservative_min_confidence: f64,
-    #[config(env = "CONSERVATIVE_MAX_SIGNALS", default = 3)]
-    pub conservative_max_signals: usize,
-    #[config(env = "CONSERVATIVE_MIN_BET", default = 15.0)]
-    pub conservative_min_bet: f64,
+    // Per-strategy parameters are not fields here: see `strategy::PRESETS`
+    // and its `<NAME>_KELLY_FRACTION` / `_MIN_EDGE` / ... env overrides.
 
     // --- Early exit (disabled by default — let all bets resolve for learning) ---
     /// Stop-loss: exit if unrealized loss exceeds this fraction of cost.
@@ -296,21 +263,6 @@ impl AppConfig {
             max_price: 0.97,
             strategy_bankroll: 300.0,
             strategies: "aggressive,balanced,conservative".into(),
-            aggressive_kelly_fraction: 0.50,
-            aggressive_min_edge: 0.05,
-            aggressive_min_confidence: 0.40,
-            aggressive_max_signals: 10,
-            aggressive_min_bet: 5.0,
-            balanced_kelly_fraction: 0.25,
-            balanced_min_edge: 0.06,
-            balanced_min_confidence: 0.40,
-            balanced_max_signals: 5,
-            balanced_min_bet: 5.0,
-            conservative_kelly_fraction: 0.15,
-            conservative_min_edge: 0.08,
-            conservative_min_confidence: 0.50,
-            conservative_max_signals: 3,
-            conservative_min_bet: 15.0,
             stop_loss_pct: 999.0,
             exit_days_before_expiry: 0,
             block_sports: true,

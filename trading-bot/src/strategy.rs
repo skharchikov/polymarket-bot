@@ -1,4 +1,9 @@
+use std::str::FromStr;
+
+use anyhow::{Result, anyhow};
+
 use crate::scanner::signal::Signal;
+pub use polymarket_common::format::{source_icon, strategy_label};
 use polymarket_common::pricing::kelly::fractional_kelly;
 use polymarket_common::signal::SignalSource;
 
@@ -18,64 +23,116 @@ pub struct AcceptedSignal {
     pub kelly_size: f64,
 }
 
+/// Default parameters of a named strategy.
+struct Preset {
+    name: &'static str,
+    kelly_fraction: f64,
+    min_effective_edge: f64,
+    min_confidence: f64,
+    max_signals_per_day: usize,
+    min_bet: f64,
+}
+
+/// Every known strategy. Adding one is a row here (plus its emoji in
+/// `polymarket_common::format::strategy_label`); each parameter can be
+/// overridden with `<NAME>_KELLY_FRACTION`, `_MIN_EDGE`, `_MIN_CONFIDENCE`,
+/// `_MAX_SIGNALS`, `_MIN_BET`.
+const PRESETS: &[Preset] = &[
+    Preset {
+        name: "aggressive",
+        kelly_fraction: 0.50,
+        min_effective_edge: 0.05,
+        min_confidence: 0.40,
+        max_signals_per_day: 10,
+        min_bet: 5.0,
+    },
+    Preset {
+        name: "balanced",
+        kelly_fraction: 0.25,
+        min_effective_edge: 0.06,
+        min_confidence: 0.40,
+        max_signals_per_day: 5,
+        min_bet: 5.0,
+    },
+    Preset {
+        name: "conservative",
+        kelly_fraction: 0.15,
+        min_effective_edge: 0.08,
+        min_confidence: 0.50,
+        max_signals_per_day: 3,
+        min_bet: 15.0,
+    },
+];
+
+/// `env("{prefix}_{param}")` parsed, or `default` when unset.
+fn env_or<T: FromStr>(
+    env: &impl Fn(&str) -> Option<String>,
+    prefix: &str,
+    param: &str,
+    default: T,
+) -> Result<T>
+where
+    T::Err: std::fmt::Display,
+{
+    let key = format!("{prefix}_{param}");
+    match env(&key) {
+        None => Ok(default),
+        Some(v) => v
+            .trim()
+            .parse()
+            .map_err(|e| anyhow!("invalid {key}={v:?}: {e}")),
+    }
+}
+
 impl StrategyProfile {
-    /// Build strategies from config. All parameters come from env vars with defaults.
-    pub fn from_config(cfg: &crate::config::AppConfig) -> Vec<Self> {
+    /// Build the strategies named in `names` (comma-separated, any case)
+    /// from [`PRESETS`], applying `<NAME>_<PARAM>` overrides from `env`
+    /// (e.g. `AGGRESSIVE_MIN_EDGE`). Unknown names are skipped; if none are
+    /// valid, falls back to `aggressive`. A malformed override is an error.
+    pub fn load(names: &str, env: impl Fn(&str) -> Option<String>) -> Result<Vec<Self>> {
         let mut profiles = Vec::new();
-        for name in cfg.strategies.split(',').map(|s| s.trim().to_lowercase()) {
-            let profile = match name.as_str() {
-                "aggressive" => Self {
-                    name: name.clone(),
-                    kelly_fraction: cfg.aggressive_kelly_fraction,
-                    min_effective_edge: cfg.aggressive_min_edge,
-                    min_confidence: cfg.aggressive_min_confidence,
-                    max_signals_per_day: cfg.aggressive_max_signals,
-                    min_bet: cfg.aggressive_min_bet,
-                },
-                "balanced" => Self {
-                    name: name.clone(),
-                    kelly_fraction: cfg.balanced_kelly_fraction,
-                    min_effective_edge: cfg.balanced_min_edge,
-                    min_confidence: cfg.balanced_min_confidence,
-                    max_signals_per_day: cfg.balanced_max_signals,
-                    min_bet: cfg.balanced_min_bet,
-                },
-                "conservative" => Self {
-                    name: name.clone(),
-                    kelly_fraction: cfg.conservative_kelly_fraction,
-                    min_effective_edge: cfg.conservative_min_edge,
-                    min_confidence: cfg.conservative_min_confidence,
-                    max_signals_per_day: cfg.conservative_max_signals,
-                    min_bet: cfg.conservative_min_bet,
-                },
-                other => {
-                    tracing::warn!(name = other, "Unknown strategy, skipping");
-                    continue;
-                }
-            };
-            tracing::info!(
-                strategy = %profile.name,
-                kelly_fraction = profile.kelly_fraction,
-                min_edge = format!("{:.1}%", profile.min_effective_edge * 100.0),
-                min_confidence = format!("{:.0}%", profile.min_confidence * 100.0),
-                max_signals = profile.max_signals_per_day,
-                min_bet = profile.min_bet,
-                "Strategy loaded",
-            );
-            profiles.push(profile);
+        for name in names.split(',').map(|s| s.trim().to_lowercase()) {
+            match Self::from_preset(&name, &env)? {
+                Some(p) => profiles.push(p),
+                None => tracing::warn!(name = %name, "Unknown strategy, skipping"),
+            }
         }
         if profiles.is_empty() {
             tracing::warn!("No valid strategies configured, defaulting to aggressive");
-            profiles.push(Self {
-                name: "aggressive".into(),
-                kelly_fraction: cfg.aggressive_kelly_fraction,
-                min_effective_edge: cfg.aggressive_min_edge,
-                min_confidence: cfg.aggressive_min_confidence,
-                max_signals_per_day: cfg.aggressive_max_signals,
-                min_bet: cfg.aggressive_min_bet,
-            });
+            profiles.extend(Self::from_preset("aggressive", &env)?);
         }
-        profiles
+        for p in &profiles {
+            tracing::info!(
+                strategy = %p.name,
+                kelly_fraction = p.kelly_fraction,
+                min_edge = format!("{:.1}%", p.min_effective_edge * 100.0),
+                min_confidence = format!("{:.0}%", p.min_confidence * 100.0),
+                max_signals = p.max_signals_per_day,
+                min_bet = p.min_bet,
+                "Strategy loaded",
+            );
+        }
+        Ok(profiles)
+    }
+
+    /// The process-environment version of [`Self::load`].
+    pub fn load_from_env(names: &str) -> Result<Vec<Self>> {
+        Self::load(names, |k| std::env::var(k).ok())
+    }
+
+    fn from_preset(name: &str, env: &impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
+        let Some(p) = PRESETS.iter().find(|p| p.name == name) else {
+            return Ok(None);
+        };
+        let prefix = name.to_uppercase();
+        Ok(Some(Self {
+            name: name.to_string(),
+            kelly_fraction: env_or(env, &prefix, "KELLY_FRACTION", p.kelly_fraction)?,
+            min_effective_edge: env_or(env, &prefix, "MIN_EDGE", p.min_effective_edge)?,
+            min_confidence: env_or(env, &prefix, "MIN_CONFIDENCE", p.min_confidence)?,
+            max_signals_per_day: env_or(env, &prefix, "MAX_SIGNALS", p.max_signals_per_day)?,
+            min_bet: env_or(env, &prefix, "MIN_BET", p.min_bet)?,
+        }))
     }
 
     /// Evaluate a signal against this strategy's thresholds.
@@ -124,26 +181,6 @@ impl StrategyProfile {
 
     pub fn label(&self) -> &str {
         strategy_label(&self.name)
-    }
-}
-
-/// Get emoji label for a strategy name (usable without a full StrategyProfile).
-pub fn strategy_label(name: &str) -> &'static str {
-    match name {
-        "aggressive" => "🔥",
-        "balanced" => "⚖️",
-        "conservative" => "🛡️",
-        _ => "📊",
-    }
-}
-
-/// Get emoji icon for a signal source name.
-pub fn source_icon(source: &str) -> &'static str {
-    match source {
-        "xgboost" => "🤖",
-        "llm_consensus" => "🧠",
-        "copy_trade" => "👥",
-        _ => "📊",
     }
 }
 
@@ -250,42 +287,92 @@ mod tests {
         );
     }
 
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k: &str| m.get(k).cloned()
+    }
+
     #[test]
-    fn test_from_config_parses() {
-        let mut cfg = crate::config::AppConfig::test_default();
-        cfg.strategies = "aggressive, conservative".into();
-        let profiles = StrategyProfile::from_config(&cfg);
+    fn test_load_parses() {
+        let profiles = StrategyProfile::load("aggressive, conservative", no_env).unwrap();
         assert_eq!(profiles.len(), 2);
         assert_eq!(profiles[0].name, "aggressive");
         assert_eq!(profiles[1].name, "conservative");
     }
 
     #[test]
-    fn test_from_config_unknown_fallback() {
-        let mut cfg = crate::config::AppConfig::test_default();
-        cfg.strategies = "invalid".into();
-        let profiles = StrategyProfile::from_config(&cfg);
+    fn test_load_unknown_fallback() {
+        let profiles = StrategyProfile::load("invalid", no_env).unwrap();
         assert_eq!(profiles.len(), 1); // falls back to aggressive
         assert_eq!(profiles[0].name, "aggressive");
     }
 
     #[test]
-    fn test_from_config_single_strategy() {
-        let mut cfg = crate::config::AppConfig::test_default();
-        cfg.strategies = "balanced".into();
-        let profiles = StrategyProfile::from_config(&cfg);
+    fn test_load_single_strategy() {
+        let profiles = StrategyProfile::load("balanced", no_env).unwrap();
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].name, "balanced");
     }
 
     #[test]
-    fn test_from_config_trims_whitespace() {
-        let mut cfg = crate::config::AppConfig::test_default();
-        cfg.strategies = "  Aggressive , BALANCED  ".into();
-        let profiles = StrategyProfile::from_config(&cfg);
+    fn test_load_trims_whitespace() {
+        let profiles = StrategyProfile::load("  Aggressive , BALANCED  ", no_env).unwrap();
         assert_eq!(profiles.len(), 2);
         assert_eq!(profiles[0].name, "aggressive");
         assert_eq!(profiles[1].name, "balanced");
+    }
+
+    #[test]
+    fn test_preset_defaults_unchanged() {
+        let p = StrategyProfile::load("aggressive,balanced,conservative", no_env).unwrap();
+        let got: Vec<(f64, f64, f64, usize, f64)> = p
+            .iter()
+            .map(|s| {
+                (
+                    s.kelly_fraction,
+                    s.min_effective_edge,
+                    s.min_confidence,
+                    s.max_signals_per_day,
+                    s.min_bet,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0.50, 0.05, 0.40, 10, 5.0),
+                (0.25, 0.06, 0.40, 5, 5.0),
+                (0.15, 0.08, 0.50, 3, 15.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_env_override_applies() {
+        let env = env_of(&[
+            ("AGGRESSIVE_MIN_EDGE", "0.02"),
+            ("AGGRESSIVE_MAX_SIGNALS", "30"),
+            ("CONSERVATIVE_MIN_BET", "20"),
+        ]);
+        let p = StrategyProfile::load("aggressive,conservative", env).unwrap();
+        assert_eq!(p[0].min_effective_edge, 0.02);
+        assert_eq!(p[0].max_signals_per_day, 30);
+        assert_eq!(p[0].kelly_fraction, 0.50);
+        assert_eq!(p[1].min_bet, 20.0);
+    }
+
+    #[test]
+    fn test_env_override_rejects_garbage() {
+        let env = env_of(&[("BALANCED_KELLY_FRACTION", "half")]);
+        let err = StrategyProfile::load("balanced", env).unwrap_err();
+        assert!(format!("{err:#}").contains("BALANCED_KELLY_FRACTION"));
     }
 
     #[test]
@@ -319,16 +406,5 @@ mod tests {
         assert_eq!(aggressive().label(), "🔥");
         assert_eq!(balanced().label(), "⚖️");
         assert_eq!(conservative().label(), "🛡️");
-    }
-
-    #[test]
-    fn test_env_override_applies() {
-        let mut cfg = crate::config::AppConfig::test_default();
-        cfg.strategies = "aggressive".into();
-        cfg.aggressive_min_edge = 0.02;
-        cfg.aggressive_max_signals = 30;
-        let profiles = StrategyProfile::from_config(&cfg);
-        assert_eq!(profiles[0].min_effective_edge, 0.02);
-        assert_eq!(profiles[0].max_signals_per_day, 30);
     }
 }
