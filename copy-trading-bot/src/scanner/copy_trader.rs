@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use std::time::{Duration, Instant};
 
 use crate::storage::postgres::{NewCopyTradeEvent, PgPortfolio};
+use polymarket_common::telegram::html;
 
 /// Trades older than this are skipped — price has likely moved too far.
 const STALE_TRADE_SECS: i64 = 300; // 5 minutes
@@ -399,7 +400,10 @@ fn format_leaderboard_section(entries: &[LeaderboardDisplay], show_wallets: bool
         };
 
         if show_wallets {
-            lines.push(format!("{line}\n   `/follow {}`", entry.wallet));
+            lines.push(format!(
+                "{line}\n   {}",
+                html::code(&format!("/follow {}", entry.wallet))
+            ));
         } else {
             lines.push(line);
         }
@@ -426,12 +430,12 @@ fn format_leaderboard_section(entries: &[LeaderboardDisplay], show_wallets: bool
 /// ```
 pub fn format_multi_leaderboard(periods: &[(&str, &[LeaderboardDisplay])]) -> String {
     let mut parts = Vec::with_capacity(periods.len() + 2);
-    parts.push("🏆 *Polymarket Leaderboard*".to_string());
+    parts.push("🏆 <b>Polymarket Leaderboard</b>".to_string());
 
     for (label, entries) in periods.iter() {
-        let section_header = format!("\n📅 *{label}*");
+        let section_header = format!("\n📅 {}", html::b(label));
         if entries.is_empty() {
-            parts.push(format!("{section_header}\n_No data available._"));
+            parts.push(format!("{section_header}\n<i>No data available.</i>"));
         } else {
             parts.push(format!(
                 "{section_header}\n{}",
@@ -440,7 +444,7 @@ pub fn format_multi_leaderboard(periods: &[(&str, &[LeaderboardDisplay])]) -> St
         }
     }
 
-    parts.push("\n_Data from Polymarket Data API_".to_string());
+    parts.push("\n<i>Data from Polymarket Data API</i>".to_string());
     parts.join("\n")
 }
 
@@ -457,12 +461,12 @@ fn return_rank_str(_rank: usize) -> &'static str {
 pub fn format_top_traders_digest(entries: &[LeaderboardDisplay], n: usize) -> String {
     let top = &entries[..n.min(entries.len())];
     if top.is_empty() {
-        return "📈 *Top Traders — This Month*\n\n_No leaderboard data available right now._"
+        return "📈 <b>Top Traders — This Month</b>\n\n<i>No leaderboard data available right now.</i>"
             .to_string();
     }
 
     let mut parts = vec![
-        "📈 *Top Traders — This Month*".to_string(),
+        "📈 <b>Top Traders — This Month</b>".to_string(),
         "Consider copying — tap a name for their profile:".to_string(),
         String::new(),
     ];
@@ -471,12 +475,13 @@ pub fn format_top_traders_digest(entries: &[LeaderboardDisplay], n: usize) -> St
         let pnl = crate::format::format_dollars(e.pnl);
         let vol = crate::format::format_dollars(e.volume);
         parts.push(format!(
-            "{}. {link} — PnL: {pnl} | Vol: {vol}\n   `/follow {}`",
-            e.rank, e.wallet
+            "{}. {link} — PnL: {pnl} | Vol: {vol}\n   {}",
+            e.rank,
+            html::code(&format!("/follow {}", e.wallet))
         ));
     }
     parts.push(String::new());
-    parts.push("_Advisory only — you choose who to /follow._".to_string());
+    parts.push("<i>Advisory only — you choose who to /follow.</i>".to_string());
     parts.join("\n")
 }
 
@@ -949,6 +954,41 @@ mod tests {
         assert_eq!(out.chars().count(), ERROR_BODY_SNIPPET + 1);
         assert!(out.ends_with('…'));
         assert_eq!(snippet("short"), "short");
+    }
+
+    #[test]
+    fn test_multi_leaderboard_is_html_and_escaped() {
+        let entries = vec![LeaderboardDisplay {
+            rank: 1,
+            name: "a<b".into(),
+            pnl: 100.0,
+            volume: 1000.0,
+            wallet: "0x1234567890abcdef".into(),
+        }];
+        let msg = format_multi_leaderboard(&[("All Time", entries.as_slice())]);
+        assert!(msg.contains("a&lt;b"), "{msg}");
+        assert!(msg.contains("<b>Polymarket Leaderboard</b>"), "{msg}");
+        assert!(
+            msg.contains("<code>/follow 0x1234567890abcdef</code>"),
+            "{msg}"
+        );
+        assert!(!msg.contains('*'), "{msg}");
+    }
+
+    #[test]
+    fn test_top_traders_digest_is_html_and_escaped() {
+        let entries = vec![LeaderboardDisplay {
+            rank: 1,
+            name: "a<b".into(),
+            pnl: 100.0,
+            volume: 1000.0,
+            wallet: "0xabc".into(),
+        }];
+        let msg = format_top_traders_digest(&entries, 5);
+        assert!(msg.contains("<b>Top Traders — This Month</b>"), "{msg}");
+        assert!(msg.contains("a&lt;b"), "{msg}");
+        assert!(!msg.contains('*'), "{msg}");
+        assert!(format_top_traders_digest(&[], 5).contains("<i>No leaderboard"));
     }
 
     #[tokio::test]

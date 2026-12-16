@@ -12,6 +12,7 @@ use crate::scanner::copy_trader::CopyTraderMonitor;
 use crate::state::AppState;
 use crate::storage::postgres::PgPortfolio;
 use crate::telegram::notifier::{BotKind, TelegramNotifier};
+use polymarket_common::telegram::html;
 
 /// Broadcast a message to the owner and all active subscribers.
 ///
@@ -109,7 +110,7 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
 
     let _ = notifier
         .send(&format!(
-            "👥 *Copy Trading Bot* started\n\n\
+            "👥 <b>Copy Trading Bot</b> started\n\n\
              ⏱ Poll interval: every {}min",
             cfg.copy_trade_interval_mins,
         ))
@@ -159,9 +160,11 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
                         let _ = cmd_state
                             .notifier
                             .send(&format!(
-                                "🆕 *New user joined*\n\n\
-                                 👤 {fname} (@{uname})\n\
-                                 🆔 `{chat_id}`"
+                                "🆕 <b>New user joined</b>\n\n\
+                                 👤 {} (@{})\n\
+                                 🆔 <code>{chat_id}</code>",
+                                html::escape(fname),
+                                html::escape(uname)
                             ))
                             .await;
                     }

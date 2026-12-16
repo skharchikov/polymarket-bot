@@ -14,6 +14,7 @@ use crate::storage::portfolio::{BetSide, NewBet};
 use crate::storage::postgres::PgPortfolio;
 use crate::strategy::StrategyProfile;
 use crate::telegram::notifier::TelegramNotifier;
+use polymarket_common::telegram::html;
 
 pub async fn alert_loop(
     mut alert_rx: mpsc::Receiver<ActivityAlert>,
@@ -84,14 +85,14 @@ pub async fn alert_loop(
 
             let trade_info = alert
                 .trade_size
-                .map(|s| format!(" | Trade: `${s:.0}`"))
+                .map(|s| format!(" | Trade: <code>${s:.0}</code>"))
                 .unwrap_or_default();
             let arrow = if delta_pct > 0.0 { "📈" } else { "📉" };
-            let q = format::truncate(&bet.question, 50);
+            let q = html::i(&format::truncate(&bet.question, 50));
             let msg = format!(
-                "{arrow} *Price Move* on open bet\n\n\
-                 📋 _{q}_\n\
-                 💰 `{prev:.1}¢` → `{now:.1}¢` ({delta:+.1}%){trade}",
+                "{arrow} <b>Price Move</b> on open bet\n\n\
+                 📋 {q}\n\
+                 💰 <code>{prev:.1}¢</code> → <code>{now:.1}¢</code> ({delta:+.1}%){trade}",
                 prev = alert.prev_price * 100.0,
                 now = alert.price * 100.0,
                 delta = delta_pct,
@@ -156,12 +157,12 @@ pub async fn alert_loop(
                         BetSide::No => "🔴 NO",
                     };
                     let msg = format!(
-                        "🚫 *WS Correlation check blocked bet*\n\
-                             {side} on _{question}_\n\
-                             💬 _{reason}_",
+                        "🚫 <b>WS Correlation check blocked bet</b>\n\
+                             {side} on {question}\n\
+                             💬 {reason}",
                         side = side_emoji,
-                        question = format::truncate(&signal.question, 60),
-                        reason = decision.reason,
+                        question = html::i(&format::truncate(&signal.question, 60)),
+                        reason = html::i(&decision.reason),
                     );
                     let _ = notifier.send(&msg).await;
                     continue;
@@ -251,20 +252,20 @@ pub async fn alert_loop(
                                 BetSide::No => "🔴 NO",
                             };
                             let msg = format!(
-                                "⚡ *WS-Triggered Bet* ({label} {strat_name})\n\
+                                "⚡ <b>WS-Triggered Bet</b> ({label} {strat_name})\n\
                                  {signal_msg}\n\n\
-                                 💸 Bet: *{side}* `€{cost:.2}` ({shares:.1} shares @ `{price:.1}¢`)\n\
-                                 💰 Strategy bankroll: `€{bankroll:.2}`\n\
-                                 ✅ _Correlation: {corr_reason}_",
+                                 💸 Bet: <b>{side}</b> <code>€{cost:.2}</code> ({shares:.1} shares @ <code>{price:.1}¢</code>)\n\
+                                 💰 Strategy bankroll: <code>€{bankroll:.2}</code>\n\
+                                 ✅ {corr_reason}",
                                 label = strat.label(),
-                                strat_name = strat.name,
+                                strat_name = html::escape(&strat.name),
                                 side = side_emoji,
                                 signal_msg = signal.to_telegram_message(),
                                 cost = raw_bet,
                                 shares = shares,
                                 price = slipped_price * 100.0,
                                 bankroll = new_bankroll,
-                                corr_reason = corr_reason,
+                                corr_reason = html::i(&format!("Correlation: {corr_reason}")),
                             );
                             broadcast(&notifier, &portfolio, &msg).await;
                             break;

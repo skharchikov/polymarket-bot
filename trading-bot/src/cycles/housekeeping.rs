@@ -9,6 +9,7 @@ use crate::storage::portfolio::BetSide;
 use crate::storage::postgres::PgPortfolio;
 use crate::strategy;
 use crate::telegram::notifier::TelegramNotifier;
+use polymarket_common::telegram::html;
 
 pub async fn housekeeping_cycle(
     portfolio: &PgPortfolio,
@@ -41,15 +42,15 @@ pub async fn housekeeping_cycle(
                         BetSide::No => "🔴 NO",
                     };
                     let msg = format!(
-                        "{emoji} *Bet {result_label}* ({strat_label} {strat})\n\n\
-                         📋 _{question}_\n\
-                         🎲 Side: *{side}* — {shares:.1} shares @ `{price:.1}¢`\n\
-                         {src_icon} Edge: `+{edge:.1}%` | Conf: `{conf:.0}%`\n\
-                         💵 Stake: `€{cost:.2}` → PnL: `€{pnl:+.2}` ({roi:+.0}%)\n\n\
-                         💰 Strategy bankroll: `€{bankroll:.2}`\n\
-                         📊 Strategy: {sw}W/{sl}L `€{sp:+.2}` | All: {wins}W/{losses}L `€{total_pnl:+.2}`",
-                        strat = r.strategy,
-                        question = r.question,
+                        "{emoji} <b>Bet {result_label}</b> ({strat_label} {strat})\n\n\
+                         📋 {question}\n\
+                         🎲 Side: <b>{side}</b> — {shares:.1} shares @ <code>{price:.1}¢</code>\n\
+                         {src_icon} Edge: <code>+{edge:.1}%</code> | Conf: <code>{conf:.0}%</code>\n\
+                         💵 Stake: <code>€{cost:.2}</code> → PnL: <code>€{pnl:+.2}</code> ({roi:+.0}%)\n\n\
+                         💰 Strategy bankroll: <code>€{bankroll:.2}</code>\n\
+                         📊 Strategy: {sw}W/{sl}L <code>€{sp:+.2}</code> | All: {wins}W/{losses}L <code>€{total_pnl:+.2}</code>",
+                        strat = html::escape(&r.strategy),
+                        question = html::i(&r.question),
                         side = side_emoji,
                         shares = r.shares,
                         price = r.entry_price * 100.0,
@@ -199,15 +200,15 @@ pub async fn housekeeping_cycle(
                             BetSide::No => "🔴 NO",
                         };
                         let msg = format!(
-                            "🚨 *Early Exit* ({strat_label} {strat})\n\n\
-                             📋 _{question}_\n\
-                             🎲 Side: *{side}* — {shares:.1} shares @ `{entry:.1}¢` → `{now:.1}¢`\n\
+                            "🚨 <b>Early Exit</b> ({strat_label} {strat})\n\n\
+                             📋 {question}\n\
+                             🎲 Side: <b>{side}</b> — {shares:.1} shares @ <code>{entry:.1}¢</code> → <code>{now:.1}¢</code>\n\
                              💡 Reason: {reason}\n\
-                             💵 PnL: `€{pnl:+.2}`\n\n\
-                             💰 Strategy bankroll: `€{bankroll:.2}`\n\
-                             📊 Strategy: {sw}W/{sl}L `€{sp:+.2}` | All: {wins}W/{losses}L `€{total_pnl:+.2}`",
-                            strat = r.strategy,
-                            question = r.question,
+                             💵 PnL: <code>€{pnl:+.2}</code>\n\n\
+                             💰 Strategy bankroll: <code>€{bankroll:.2}</code>\n\
+                             📊 Strategy: {sw}W/{sl}L <code>€{sp:+.2}</code> | All: {wins}W/{losses}L <code>€{total_pnl:+.2}</code>",
+                            strat = html::escape(&r.strategy),
+                            question = html::i(&r.question),
                             side = side_emoji,
                             shares = r.shares,
                             entry = r.entry_price * 100.0,

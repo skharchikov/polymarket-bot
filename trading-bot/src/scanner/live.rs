@@ -19,6 +19,7 @@ use crate::model::sidecar::SidecarClient;
 use crate::rules::{GateInput, MarketReject, SkipSet, check_market, gate};
 use crate::storage::portfolio::{BetContext, BetSide};
 use crate::storage::postgres::RejectedSignal;
+use polymarket_common::telegram::html;
 
 use super::news::{NewsAggregator, NewsItem, NewsMatch, dedup_news};
 
@@ -90,39 +91,37 @@ impl Signal {
         let reasoning_block =
             if self.source == SignalSource::XgBoost || self.source == SignalSource::CopyTrade {
                 format!(
-                    "\n\u{1f916} _Model: {:.1}% vs market {:.1}%_",
+                    "\n\u{1f916} <i>Model: {:.1}% vs market {:.1}%</i>",
                     self.estimated_prob * 100.0,
                     self.prior * 100.0
                 )
             } else {
                 let reasoning_lines: Vec<&str> = self.reasoning.split(" | ").collect();
                 if reasoning_lines.len() > 1 {
-                    let mut block = String::from("\n\u{1f9e0} *Bayesian Agents:*\n");
+                    let mut block = String::from("\n\u{1f9e0} <b>Bayesian Agents:</b>\n");
                     for line in &reasoning_lines {
-                        let safe = sanitize_markdown(line);
-                        block.push_str(&format!("  \u{2022} _{safe}_\n"));
+                        block.push_str(&format!("  \u{2022} {}\n", html::i(line)));
                     }
                     block
                 } else {
-                    format!("\n\u{1f4a1} _{}_", sanitize_markdown(&self.reasoning))
+                    format!("\n\u{1f4a1} {}", html::i(&self.reasoning))
                 }
             };
 
         format!(
-            "{emoji} *{side_label} Signal* ({source})\n\n\
-             \u{1f4cb} [{question}]({url})\n\n\
-             \u{1f4b0} Market price: `{price:.1}\u{00a2}`\n\
-             \u{1f9ea} Estimate: `{prior:.1}%` \u{2192} `{posterior:.1}%` (LR=`{lr:.2}`)\n\
-             \u{1f4ca} Edge: `+{edge:.1}%`\n\
-             \u{1f512} Confidence: `{conf:.0}%`\n\
-             \u{1f4d0} Kelly size: `{kelly:.1}%` of bankroll\n\
-             \u{1f4a7} Volume: `${vol:.0}`\n\
+            "{emoji} <b>{side_label} Signal</b> ({source})\n\n\
+             \u{1f4cb} {question_link}\n\n\
+             \u{1f4b0} Market price: <code>{price:.1}\u{00a2}</code>\n\
+             \u{1f9ea} Estimate: <code>{prior:.1}%</code> \u{2192} <code>{posterior:.1}%</code> (LR=<code>{lr:.2}</code>)\n\
+             \u{1f4ca} Edge: <code>+{edge:.1}%</code>\n\
+             \u{1f512} Confidence: <code>{conf:.0}%</code>\n\
+             \u{1f4d0} Kelly size: <code>{kelly:.1}%</code> of bankroll\n\
+             \u{1f4a7} Volume: <code>${vol:.0}</code>\n\
              \u{1f4f0} News matched: {news_count} articles\n\
              \u{23f0} Expires: {end}\
              {reasoning}",
             source = source_tag,
-            question = self.question,
-            url = self.polymarket_url,
+            question_link = html::link(&self.question, &self.polymarket_url),
             price = self.current_price * 100.0,
             prior = self.prior * 100.0,
             posterior = self.estimated_prob * 100.0,
@@ -132,7 +131,7 @@ impl Signal {
             kelly = self.kelly_size * 100.0,
             vol = self.volume,
             news_count = self.news_matched_count,
-            end = self.end_date.as_deref().unwrap_or("N/A"),
+            end = html::escape(self.end_date.as_deref().unwrap_or("N/A")),
             reasoning = reasoning_block,
         )
     }
@@ -1952,14 +1951,6 @@ fn parse_llm_response(response: &str) -> Result<LlmEstimate> {
     }
 }
 
-/// Strip characters that break Telegram MarkdownV1 inside italic `_..._` blocks.
-fn sanitize_markdown(s: &str) -> String {
-    s.replace(['_', '*'], " ")
-        .replace('`', "'")
-        .replace('[', "(")
-        .replace(']', ")")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2087,25 +2078,6 @@ mod tests {
         assert!(parse_llm_response("not json at all").is_err());
     }
 
-    // --- sanitize_markdown ---
-
-    #[test]
-    fn test_sanitize_strips_markdown_chars() {
-        let input = "BTC_price *surged* to `$100k` [link]";
-        let result = sanitize_markdown(input);
-        assert!(!result.contains('_'));
-        assert!(!result.contains('*'));
-        assert!(!result.contains('`'));
-        assert!(!result.contains('['));
-        assert!(!result.contains(']'));
-    }
-
-    #[test]
-    fn test_sanitize_preserves_normal_text() {
-        let input = "Bitcoin rose 5% today";
-        assert_eq!(sanitize_markdown(input), input);
-    }
-
     // --- summarize_history ---
 
     #[test]
@@ -2156,6 +2128,40 @@ mod tests {
         };
         let expected = 0.20 * 0.80 * 0.10;
         assert!((signal.score() - expected).abs() < 1e-9);
+    }
+
+    // --- Signal::to_telegram_message ---
+
+    #[test]
+    fn test_telegram_message_is_html_and_escaped() {
+        let signal = Signal {
+            market_id: "test".into(),
+            question: "Will <X> & _Y_ win?".into(),
+            side: BetSide::Yes,
+            current_price: 0.50,
+            estimated_prob: 0.70,
+            confidence: 0.80,
+            edge: 0.20,
+            kelly_size: 0.10,
+            reasoning: "a<b | c & d".into(),
+            end_date: None,
+            volume: 1000.0,
+            polymarket_url: "https://polymarket.com/event/x".into(),
+            prior: 0.50,
+            combined_lr: 2.33,
+            news_matched_count: 3,
+            source: SignalSource::LlmConsensus,
+            days_to_expiry: 7.0,
+            event_slug: None,
+            context: BetContext::default(),
+            features: None,
+        };
+        let msg = signal.to_telegram_message();
+        assert!(msg.contains("Will &lt;X&gt; &amp; _Y_ win?"), "{msg}");
+        assert!(msg.contains("<b>"), "{msg}");
+        assert!(msg.contains("a&lt;b"), "{msg}");
+        assert!(!msg.contains('*'), "{msg}");
+        assert!(!msg.contains('`'), "{msg}");
     }
 
     // --- parse edge cases ---

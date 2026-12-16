@@ -5,6 +5,7 @@ use crate::data::models::GammaMarket;
 use crate::live::broadcast;
 use crate::state::AppState;
 use crate::storage::portfolio::BetSide;
+use polymarket_common::telegram::html;
 
 const GAMMA_API: &str = "https://gamma-api.polymarket.com";
 
@@ -26,14 +27,14 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
                     };
                     let roi = bet_roi(r.pnl, r.cost, r.entry_fee);
                     let msg = format!(
-                        "{emoji} *Copy Bet {result_label}* ({strat})\n\n\
-                         📋 _{question}_\n\
-                         🎲 Side: *{side}* — {shares:.1} shares @ `{price:.1}¢`\n\
-                         💵 Stake: `€{cost:.2}` → PnL: `€{pnl:+.2}` ({roi:+.0}%)\n\n\
-                         💰 Strategy bankroll: `€{bankroll:.2}`\n\
-                         📊 Strategy: {sw}W/{sl}L `€{sp:+.2}` | All: {wins}W/{losses}L `€{total_pnl:+.2}`",
-                        strat = r.strategy,
-                        question = r.question,
+                        "{emoji} <b>Copy Bet {result_label}</b> ({strat})\n\n\
+                         📋 {question}\n\
+                         🎲 Side: <b>{side}</b> — {shares:.1} shares @ <code>{price:.1}¢</code>\n\
+                         💵 Stake: <code>€{cost:.2}</code> → PnL: <code>€{pnl:+.2}</code> ({roi:+.0}%)\n\n\
+                         💰 Strategy bankroll: <code>€{bankroll:.2}</code>\n\
+                         📊 Strategy: {sw}W/{sl}L <code>€{sp:+.2}</code> | All: {wins}W/{losses}L <code>€{total_pnl:+.2}</code>",
+                        strat = html::escape(&r.strategy),
+                        question = html::i(&r.question),
                         side = side_emoji,
                         shares = r.shares,
                         price = r.entry_price * 100.0,

@@ -9,6 +9,7 @@ use crate::live::ScanStats;
 use crate::scanner::live::LiveScanner;
 use crate::storage::postgres::PgPortfolio;
 use crate::telegram::notifier::TelegramNotifier;
+use polymarket_common::telegram::html;
 
 /// Dispatch a single Telegram command and return the reply string.
 ///
@@ -31,13 +32,14 @@ pub async fn handle_command(
         "start" => {
             let name = first_name.unwrap_or("there");
             format!(
-                "👋 Hi {name}! I'm the Polymarket Signal Bot.\n\n\
+                "👋 Hi {}! I'm the Polymarket Signal Bot.\n\n\
                  Commands:\n\
                  /stats — portfolio statistics\n\
                  /open — open positions\n\
                  /brier — model accuracy\n\
                  /health — bot health\n\
-                 /help — show commands"
+                 /help — show commands",
+                html::escape(name)
             )
         }
         "stats" => match portfolio.stats_summary_ml_only().await {
@@ -78,7 +80,7 @@ pub async fn handle_command(
                 None => "\n🧠 Model: unavailable".to_string(),
             };
             format!(
-                "🏥 *Bot Health*\n\n\
+                "🏥 <b>Bot Health</b>\n\n\
                  ⏱ Uptime: {hours}h {mins}m\n\
                  🔄 Scans completed: {scans}\n\
                  🔍 Markets scanned: {mkts}\n\
@@ -86,14 +88,14 @@ pub async fn handle_command(
                  📰 News processed: {news}{model_line}",
             )
         }
-        "help" => "📖 *Commands*\n\n\
+        "help" => "📖 <b>Commands</b>\n\n\
                  /stats — portfolio statistics\n\
                  /open — open positions\n\
                  /brier — model accuracy\n\
                  /health — bot health & uptime\n\
                  /help — this message"
             .to_string(),
-        _ => format!("❓ Unknown command: /{cmd}\nTry /help"),
+        _ => format!("❓ Unknown command: /{}\nTry /help", html::escape(cmd)),
     }
 }
 

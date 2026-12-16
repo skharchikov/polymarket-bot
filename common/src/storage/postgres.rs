@@ -3,6 +3,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
 use super::portfolio::{Bet, BetContext, BetSide, CopyRef, NewBet};
+use crate::telegram::html;
 
 /// A signal that was evaluated but didn't pass the scanner gate.
 #[derive(Debug, Clone)]
@@ -645,7 +646,8 @@ impl PgPortfolio {
             let icon = if *source == "xgboost" { "🤖" } else { "🧠" };
             let se = if ss > 0.0 { "✅" } else { "❌" };
             source_lines.push_str(&format!(
-                "\n{icon} <i>{source}</i>: <code>{sb:.4}</code> ({sn}) {se} <code>{ss:+.1}%</code>"
+                "\n{icon} <i>{}</i>: <code>{sb:.4}</code> ({sn}) {se} <code>{ss:+.1}%</code>",
+                html::escape(source)
             ));
         }
 

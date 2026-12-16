@@ -12,6 +12,7 @@ use crate::storage::portfolio::{BetSide, NewBet};
 use crate::storage::postgres::PgPortfolio;
 use crate::strategy::StrategyProfile;
 use crate::telegram::notifier::TelegramNotifier;
+use polymarket_common::telegram::html;
 
 struct PendingBet<'a> {
     signal: &'a Signal,
@@ -226,12 +227,12 @@ pub async fn bet_scan_cycle(
                     notify_owner(
                         notifier,
                         &format!(
-                            "🚫 *Correlation check blocked bet*\n\
-                             {side} on _{question}_\n\
-                             💬 _{reason}_",
+                            "🚫 <b>Correlation check blocked bet</b>\n\
+                             {side} on {question}\n\
+                             💬 {reason}",
                             side = side_emoji,
-                            question = format::truncate(&signal.question, 60),
-                            reason = decision.reason,
+                            question = html::i(&format::truncate(&signal.question, 60)),
+                            reason = html::i(&decision.reason),
                         ),
                     )
                     .await;
@@ -297,7 +298,7 @@ pub async fn bet_scan_cycle(
                         bets_placed.push(format!(
                             "{} {} €{:.2}",
                             strat.label(),
-                            format::truncate(&signal.question, 40),
+                            html::escape(&format::truncate(&signal.question, 40)),
                             pb.bet_amount,
                         ));
 
@@ -307,9 +308,9 @@ pub async fn bet_scan_cycle(
                                 .news_headlines
                                 .iter()
                                 .take(3)
-                                .map(|h| format!("  • _{}_", format::truncate(h, 80)))
+                                .map(|h| format!("  • {}", html::i(&format::truncate(h, 80))))
                                 .collect();
-                            format!("\n📰 *Triggered by:*\n{}\n", headlines.join("\n"))
+                            format!("\n📰 <b>Triggered by:</b>\n{}\n", headlines.join("\n"))
                         } else {
                             String::new()
                         };
@@ -319,17 +320,17 @@ pub async fn bet_scan_cycle(
                             BetSide::No => "🔴 NO",
                         };
                         let msg = format!(
-                            "{label} *{strat_name}*\n\
+                            "{label} <b>{strat_name}</b>\n\
                              {signal_msg}\n\
                              {news}\n\
-                             💸 *Bet: {side}*\n\
-                             💵 Stake: `€{cost:.2}` ({shares:.1} shares @ `{price:.1}¢`)\n\
-                             🏷 Fees: `€{fee:.2}` (slippage + trading)\n\
-                             💰 Strategy bankroll: `€{bankroll:.2}`\n\
+                             💸 <b>Bet: {side}</b>\n\
+                             💵 Stake: <code>€{cost:.2}</code> ({shares:.1} shares @ <code>{price:.1}¢</code>)\n\
+                             🏷 Fees: <code>€{fee:.2}</code> (slippage + trading)\n\
+                             💰 Strategy bankroll: <code>€{bankroll:.2}</code>\n\
                              📊 Open bets: {open} | Strategy signals: {today}/{max}\n\
-                             ✅ _Correlation: {corr_reason}_",
+                             ✅ {corr_reason}",
                             label = strat.label(),
-                            strat_name = strat.name,
+                            strat_name = html::escape(&strat.name),
                             signal_msg = signal.to_telegram_message(),
                             news = news_section,
                             side = side_emoji,
@@ -341,7 +342,7 @@ pub async fn bet_scan_cycle(
                             open = open_count,
                             today = strat_signals,
                             max = strat.max_signals_per_day,
-                            corr_reason = decision.reason,
+                            corr_reason = html::i(&format!("Correlation: {}", decision.reason)),
                         );
                         broadcast(notifier, portfolio, &msg).await;
 
@@ -377,14 +378,14 @@ pub async fn bet_scan_cycle(
                 let sources: String = result
                     .source_counts
                     .iter()
-                    .map(|(name, count)| format!("{name}(`{count}`)"))
+                    .map(|(name, count)| format!("{}(<code>{count}</code>)", html::escape(name)))
                     .collect::<Vec<_>>()
                     .join(" · ");
 
                 let mut summary = format!(
                     "📡 {sources}\n\
-                     📊 `{eligible}` markets, `{matched}` matched → `{assessed}` assessed\n\
-                     🎯 `{bets}` bets placed, `{candidates}` candidates, `{gate_rej}` gate rejected",
+                     📊 <code>{eligible}</code> markets, <code>{matched}</code> matched → <code>{assessed}</code> assessed\n\
+                     🎯 <code>{bets}</code> bets placed, <code>{candidates}</code> candidates, <code>{gate_rej}</code> gate rejected",
                     eligible = result.markets_scanned,
                     matched = result.news_matched,
                     assessed = result.llm_assessed,
@@ -394,7 +395,7 @@ pub async fn bet_scan_cycle(
                 );
 
                 if !bets_placed.is_empty() {
-                    summary.push_str("\n\n✅ *Bets placed:*");
+                    summary.push_str("\n\n✅ <b>Bets placed:</b>");
                     for b in &bets_placed {
                         summary.push_str(&format!("\n  {b}"));
                     }

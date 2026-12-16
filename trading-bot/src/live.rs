@@ -13,6 +13,7 @@ use crate::scanner::ws::{ActivityAlert, MarketWatcher};
 use crate::storage::postgres::PgPortfolio;
 use crate::strategy::StrategyProfile;
 use crate::telegram::notifier::{BotKind, TelegramNotifier};
+use polymarket_common::telegram::html;
 
 /// Curated victory GIFs sent on winning bets.
 const VICTORY_GIFS: &[&str] = &[
@@ -177,9 +178,9 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
         };
         total_bankroll += s_bankroll;
         strat_lines.push(format!(
-            "{} *{}*: `€{:.2}` ({:+.1}%) | PnL `€{:+.2}` | {}W/{}L | {} open",
+            "{} <b>{}</b>: <code>€{:.2}</code> ({:+.1}%) | PnL <code>€{:+.2}</code> | {}W/{}L | {} open",
             strat.label(),
-            strat.name,
+            html::escape(&strat.name),
             s_bankroll,
             s_roi,
             s_pnl,
@@ -202,26 +203,29 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
     let build_tag = env!("BUILD_TAG");
     let changelog = env!("BUILD_CHANGELOG");
     let version_line = if !build_tag.is_empty() && format!("v{version}") != build_tag {
-        format!("`v{version}` (since {build_tag})")
+        format!(
+            "<code>v{version}</code> (since {})",
+            html::escape(build_tag)
+        )
     } else {
-        format!("`v{version}`")
+        format!("<code>v{version}</code>")
     };
 
     let changelog_section = if changelog == "No changes since last release" {
         String::new()
     } else {
-        format!("\n\n📝 *Changes:*\n{changelog}")
+        format!("\n\n📝 <b>Changes:</b>\n{}", html::escape(changelog))
     };
 
     let _ = notifier
         .send(&format!(
-            "🤖 *Polymarket Signal Bot* {version_line}\
+            "🤖 <b>Polymarket Signal Bot</b> {version_line}\
              {changelog_section}\n\n\
-             💰 Bankroll: `€{total_bankroll:.2}` (started: `€{starting:.2}`)\n\
-             💵 PnL: `€{total_pnl:+.2}` | ROI: `{total_roi:+.1}%`\n\
+             💰 Bankroll: <code>€{total_bankroll:.2}</code> (started: <code>€{starting:.2}</code>)\n\
+             💵 PnL: <code>€{total_pnl:+.2}</code> | ROI: <code>{total_roi:+.1}%</code>\n\
              📊 Open: {open_count} | Record: {wins}W/{losses}L\n\n\
              {strat_details}\n\n\
-             ⚙️ *Config:*\n\
+             ⚙️ <b>Config:</b>\n\
              ⏱ Bet scan: every {bet_min}min | News: {news_status} | HK: every {hk_min}min\n\
              🎯 Max {max_sig} signals/day (per strategy) | Kelly: {kelly:.0}%\n\
              🔍 Min edge: {edge:.0}% | Min volume: ${vol:.0}\n\
@@ -248,13 +252,15 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
             vol = cfg.min_volume,
             pipeline = if cfg.model_sidecar_url.is_empty() {
                 format!(
-                    "XGBoost → Bayesian (LLM fallback: `{}` {}-agent)",
-                    cfg.llm_model, cfg.consensus_agents
+                    "XGBoost → Bayesian (LLM fallback: <code>{}</code> {}-agent)",
+                    html::escape(&cfg.llm_model),
+                    cfg.consensus_agents
                 )
             } else {
                 format!(
-                    "Ensemble sidecar → Bayesian (LLM fallback: `{}` {}-agent)",
-                    cfg.llm_model, cfg.consensus_agents
+                    "Ensemble sidecar → Bayesian (LLM fallback: <code>{}</code> {}-agent)",
+                    html::escape(&cfg.llm_model),
+                    cfg.consensus_agents
                 )
             },
             sl = cfg.stop_loss_pct * 100.0,
@@ -303,13 +309,13 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
                     let h = (age / 3600.0) as u64;
                     let m = ((age % 3600.0) / 60.0) as u64;
                     let _ = hk_notifier
-                        .send(&format!("🧠 *Model retrained* (age: {h}h {m}m)"))
+                        .send(&format!("🧠 <b>Model retrained</b> (age: {h}h {m}m)"))
                         .await;
                     tracing::info!(age_secs = age, "Model retrain detected");
                     overdue_alerted = false;
                 } else if age > hk_retrain_max_secs && !overdue_alerted {
                     let _ = hk_notifier
-                        .send("⚠️ *Model retrain overdue* — sidecar may have failed")
+                        .send("⚠️ <b>Model retrain overdue</b> — sidecar may have failed")
                         .await;
                     tracing::warn!(age_secs = age, "Model retrain overdue");
                     overdue_alerted = true;
@@ -385,9 +391,11 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
                         let fname = first_name.as_deref().unwrap_or("—");
                         let _ = cmd_notifier
                             .send(&format!(
-                                "🆕 *New user joined*\n\n\
-                                 👤 {fname} (@{uname})\n\
-                                 🆔 `{chat_id}`"
+                                "🆕 <b>New user joined</b>\n\n\
+                                 👤 {} (@{})\n\
+                                 🆔 <code>{chat_id}</code>",
+                                html::escape(fname),
+                                html::escape(uname)
                             ))
                             .await;
                     }

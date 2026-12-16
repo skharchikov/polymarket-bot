@@ -9,6 +9,7 @@ use crate::scanner::copy_trader::fetch_trader_username;
 use crate::signal::SignalSource;
 use crate::state::AppState;
 use crate::storage::portfolio::{BetSide, CopyRef, NewBet};
+use polymarket_common::telegram::html;
 
 /// Default bankroll for a newly followed trader.
 pub const COPY_TRADER_STARTING_BANKROLL: f64 = 1000.0;
@@ -125,18 +126,18 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
                             BetSide::No => "🔴 NO",
                         };
                         let msg = format!(
-                            "👥 *Copy Exit*\n\
-                             📋 _{question}_\n\
-                             🎲 Side: *{side}* — {shares:.1} shares @ `{entry:.1}¢` → `{now:.1}¢`\n\
-                             👤 Trader: `{trader}` sold at `{sold:.1}¢`\n\
-                             💵 PnL: `€{pnl:+.2}`\n\
-                             💰 Trader bankroll: `€{bankroll:.2}`",
-                            question = format::truncate(&r.question, 60),
+                            "👥 <b>Copy Exit</b>\n\
+                             📋 {question}\n\
+                             🎲 Side: <b>{side}</b> — {shares:.1} shares @ <code>{entry:.1}¢</code> → <code>{now:.1}¢</code>\n\
+                             👤 Trader: <code>{trader}</code> sold at <code>{sold:.1}¢</code>\n\
+                             💵 PnL: <code>€{pnl:+.2}</code>\n\
+                             💰 Trader bankroll: <code>€{bankroll:.2}</code>",
+                            question = html::i(&format::truncate(&r.question, 60)),
                             side = side_emoji,
                             shares = r.shares,
                             entry = r.entry_price * 100.0,
                             now = current_yes_price * 100.0,
-                            trader = trader_name,
+                            trader = html::escape(trader_name),
                             sold = trade.price * 100.0,
                             pnl = r.pnl,
                             bankroll = r.bankroll,
