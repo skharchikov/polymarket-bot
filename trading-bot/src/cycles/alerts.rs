@@ -182,13 +182,20 @@ pub async fn alert_loop(
 
                 // Process through strategies — only first matching strategy bets
                 for strat in strategies.iter() {
-                    if portfolio
-                        .is_strategy_paused(&strat.name)
-                        .await
-                        .unwrap_or(false)
-                    {
-                        tracing::info!(strategy = %strat.name, "Strategy paused, skipping WS bet");
-                        continue;
+                    match portfolio.is_strategy_paused(&strat.name).await {
+                        Ok(true) => {
+                            tracing::info!(strategy = %strat.name, "Strategy paused, skipping WS bet");
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                err = format!("{e:#}"),
+                                strategy = %strat.name,
+                                "Pause check failed, skipping strategy for this alert"
+                            );
+                            continue;
+                        }
                     }
                     let sent = portfolio
                         .strategy_signals_today(&strat.name)
