@@ -25,15 +25,24 @@ impl std::fmt::Display for SendError {
 impl std::error::Error for SendError {}
 
 /// Classify a Telegram sendMessage failure. `error_code` is Telegram's numeric
-/// code (None for a transport/network error). 400 (chat not found) and 403
-/// (bot blocked / user deactivated) mean the chat is permanently unreachable.
+/// code (None for a transport/network error). Permanent (chat unreachable,
+/// prune it) is any 403, or a 400 whose description says the chat/user is
+/// gone. Every other 400 (bad markup, invalid button data, ...) is our own
+/// bug and must never prune subscribers.
 pub fn classify_telegram_error(error_code: Option<i64>, body: &str) -> SendError {
-    // A parse error is our own formatting bug, not a dead chat: never prune for it.
-    if error_code == Some(400) && body.to_lowercase().contains("can't parse entities") {
-        return SendError::Transient(body.to_string());
-    }
+    const GONE: [&str; 5] = [
+        "chat not found",
+        "user is deactivated",
+        "bot was blocked",
+        "chat_id is empty",
+        "peer_id_invalid",
+    ];
+    let lower = body.to_lowercase();
     match error_code {
-        Some(400) | Some(403) => SendError::Permanent(body.to_string()),
+        Some(403) => SendError::Permanent(body.to_string()),
+        Some(400) if GONE.iter().any(|g| lower.contains(g)) => {
+            SendError::Permanent(body.to_string())
+        }
         _ => SendError::Transient(body.to_string()),
     }
 }
@@ -95,6 +104,10 @@ pub(crate) fn card_text(text: &str) -> String {
         return format!("{text}{FOOTER}");
     }
     let mut t: String = text.chars().take(budget - 1).collect();
+    // Lines are tag-balanced, so cutting at a newline never leaves an open pair.
+    if let Some(i) = t.rfind('\n') {
+        t.truncate(i);
+    }
     // Don't leave a dangling tag or entity at the cut.
     let mut cut = t.len();
     if let Some(i) = t.rfind('<')
@@ -549,7 +562,6 @@ impl TelegramNotifier {
     }
 }
 
-/// True when a Bot API response body reports success.
 /// Build a `setMyCommands` body; `scope_chat` limits it to one chat.
 pub(crate) fn commands_payload(
     commands: &[(&str, &str)],
@@ -566,6 +578,7 @@ pub(crate) fn commands_payload(
     body
 }
 
+/// True when a Bot API response body reports success.
 fn poll_response_ok(json: &serde_json::Value) -> bool {
     json["ok"].as_bool() == Some(true)
 }
@@ -726,6 +739,46 @@ mod tests {
         let amp = format!("{}&amp;&amp;&amp;", "x".repeat(budget - 1 - 2));
         let t = card_text(&amp);
         assert!(!t.strip_suffix(FOOTER).unwrap().contains('&'));
+    }
+
+    #[test]
+    fn classify_narrowed_400s() {
+        let bad_button = r#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_DATA_INVALID"}"#;
+        assert!(matches!(
+            classify_telegram_error(Some(400), bad_button),
+            SendError::Transient(_)
+        ));
+        let gone = r#"{"ok":false,"error_code":400,"description":"Bad Request: Chat Not Found"}"#;
+        assert!(matches!(
+            classify_telegram_error(Some(400), gone),
+            SendError::Permanent(_)
+        ));
+        let deact = r#"{"ok":false,"error_code":400,"description":"Bad Request: PEER_ID_INVALID"}"#;
+        assert!(matches!(
+            classify_telegram_error(Some(400), deact),
+            SendError::Permanent(_)
+        ));
+        assert!(matches!(
+            classify_telegram_error(Some(403), "Forbidden: whatever"),
+            SendError::Permanent(_)
+        ));
+    }
+
+    #[test]
+    fn card_text_truncates_at_line_boundary() {
+        // Vary the offset so the raw cut lands at every position of the line.
+        for pad in 0..20 {
+            let text = format!("{}{}", "p".repeat(pad), "<code>x</code> line\n".repeat(400));
+            assert!(text.chars().count() > TELEGRAM_MAX_CHARS);
+            let t = card_text(&text);
+            assert_eq!(
+                t.matches("<code>").count(),
+                t.matches("</code>").count(),
+                "pad {pad}"
+            );
+            assert!(t.chars().count() <= TELEGRAM_MAX_CHARS);
+            assert!(t.contains("…"));
+        }
     }
 
     #[test]
