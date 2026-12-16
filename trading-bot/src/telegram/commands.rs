@@ -8,6 +8,7 @@ use crate::config::AppConfig;
 use crate::live::ScanStats;
 use crate::scanner::live::LiveScanner;
 use crate::telegram::notifier::TelegramNotifier;
+use polymarket_common::polymarket::PolymarketClient;
 use polymarket_common::storage::postgres::PgPortfolio;
 
 /// Dispatch a single Telegram command and return the reply string.
@@ -22,7 +23,7 @@ pub async fn handle_command(
     portfolio: &PgPortfolio,
     _notifier: &TelegramNotifier,
     scanner: &LiveScanner,
-    _http: &reqwest::Client,
+    pm: &PolymarketClient,
     _cfg: &AppConfig,
     stats: &Arc<ScanStats>,
     start: &Instant,
@@ -40,14 +41,14 @@ pub async fn handle_command(
                  /help — show commands"
             )
         }
-        "stats" => match portfolio.stats_summary_ml_only().await {
+        "stats" => match portfolio.stats_summary_ml_only(pm).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(err = format!("{e:#}"), "Failed to build stats");
                 "⚠️ Failed to load stats".to_string()
             }
         },
-        "open" => match portfolio.open_bets_summary().await {
+        "open" => match portfolio.open_bets_summary(pm).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(err = format!("{e:#}"), "Failed to build open bets");
@@ -107,7 +108,7 @@ mod tests {
             p: &PgPortfolio,
             n: &TelegramNotifier,
             s: &LiveScanner,
-            h: &reqwest::Client,
+            h: &PolymarketClient,
             c: &AppConfig,
             st: &Arc<ScanStats>,
             i: &Instant,

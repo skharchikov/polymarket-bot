@@ -12,6 +12,7 @@ use crate::scanner::ws::{ActivityAlert, MarketWatcher};
 use crate::strategy::StrategyProfile;
 use crate::telegram::notifier::{BotKind, TelegramNotifier};
 use polymarket_common::metrics;
+use polymarket_common::polymarket::PolymarketClient;
 use polymarket_common::storage::postgres::PgPortfolio;
 
 /// Curated victory GIFs sent on winning bets.
@@ -126,8 +127,12 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
     portfolio.run_migrations().await?;
     tracing::info!("Database connected and migrations applied");
 
+    // Short-timeout client for interactive lookups (commands, backfill):
+    // a slow Gamma must not stall a Telegram reply.
+    let quick_pm = PolymarketClient::new(Duration::from_secs(5))?;
+
     // Backfill URLs for any bets that were placed before the url column existed
-    if let Err(e) = portfolio.backfill_urls().await {
+    if let Err(e) = portfolio.backfill_urls(&quick_pm).await {
         tracing::warn!(err = format!("{e:#}"), "URL backfill failed (non-fatal)");
     }
 
@@ -353,11 +358,7 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
         }
     });
 
-    // Shared HTTP client for commands that need outbound requests (e.g. /leaderboard).
-    let cmd_http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .expect("failed to build command HTTP client");
+    let cmd_pm = quick_pm.clone();
 
     // Spawn Telegram command polling loop
     let cmd_portfolio = Arc::clone(&portfolio);
@@ -406,7 +407,7 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
                     &cmd_portfolio,
                     &cmd_notifier,
                     &cmd_scanner,
-                    &cmd_http,
+                    &cmd_pm,
                     &cmd_cfg,
                     &cmd_stats,
                     &cmd_start,

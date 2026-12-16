@@ -1,13 +1,11 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use confique::{Config, Layer};
-use reqwest::Client;
 use std::time::Duration;
 use tokio::time::sleep;
 
-use super::models::{GammaMarket, HistoricalMarket, PriceHistoryResponse, PriceTick};
+use super::models::{GammaMarket, HistoricalMarket, PriceTick};
+use crate::polymarket::PolymarketClient;
 
-const GAMMA_API: &str = "https://gamma-api.polymarket.com";
-const CLOB_API: &str = "https://clob.polymarket.com";
 const PAGE_SIZE: usize = 100;
 
 #[derive(Config)]
@@ -34,34 +32,17 @@ impl Default for CrawlerConfig {
 }
 
 pub struct Crawler {
-    client: Client,
+    client: PolymarketClient,
     config: CrawlerConfig,
 }
 
 impl Crawler {
     pub fn new(config: CrawlerConfig) -> Self {
         Self {
-            client: Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()
+            client: PolymarketClient::new(Duration::from_secs(30))
                 .expect("failed to build HTTP client"),
             config,
         }
-    }
-
-    async fn fetch_page(&self, offset: usize, limit: usize) -> Result<Vec<GammaMarket>> {
-        let url = format!(
-            "{GAMMA_API}/markets?closed=true&limit={limit}&offset={offset}&order=updatedAt&ascending=false"
-        );
-        let markets: Vec<GammaMarket> = self
-            .client
-            .get(&url)
-            .send()
-            .await?
-            .json()
-            .await
-            .context("failed to parse gamma markets")?;
-        Ok(markets)
     }
 
     async fn fetch_resolved_markets(&self) -> Result<Vec<GammaMarket>> {
@@ -71,7 +52,7 @@ impl Crawler {
 
         while all.len() < total {
             let page_size = PAGE_SIZE.min(total - all.len());
-            let page = self.fetch_page(offset, page_size).await?;
+            let page = self.client.closed_markets_page(offset, page_size).await?;
             let count = page.len();
             all.extend(page);
             tracing::info!(fetched = all.len(), target = total, "Fetching markets...");
@@ -87,16 +68,7 @@ impl Crawler {
     }
 
     pub async fn fetch_price_history(&self, token_id: &str) -> Result<Vec<PriceTick>> {
-        let url = format!("{CLOB_API}/prices-history?market={token_id}&interval=max");
-        let resp: PriceHistoryResponse = self
-            .client
-            .get(&url)
-            .send()
-            .await?
-            .json()
-            .await
-            .context("failed to parse price history")?;
-        Ok(resp.history)
+        self.client.price_history(token_id, None).await
     }
 
     pub async fn build_dataset(&self) -> Result<Vec<HistoricalMarket>> {

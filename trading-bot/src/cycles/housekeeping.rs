@@ -24,7 +24,7 @@ pub async fn housekeeping_cycle(
 
     for market_id in &open_ids {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        match scanner.check_market_resolution(market_id).await {
+        match scanner.polymarket().resolution(market_id).await {
             Ok(Some(yes_won)) => {
                 // Resolve LLM estimates for calibration tracking
                 if let Err(e) = portfolio.resolve_estimates(market_id, yes_won).await {
@@ -124,7 +124,7 @@ pub async fn housekeeping_cycle(
 
         for bet in &open_bets {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let current = match scanner.fetch_current_price(&bet.market_id).await {
+            let current = match scanner.polymarket().yes_price(&bet.market_id).await {
                 Ok(Some(p)) => p,
                 Ok(None) => {
                     views.push(format::OpenBetView {

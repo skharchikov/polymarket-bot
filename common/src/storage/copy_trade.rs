@@ -4,6 +4,7 @@
 //! Private postgres internals (`pool`, `FollowedTraderRow`) are exposed via
 //! `pub(super)` so this module can access them without a full visibility bump.
 
+use crate::polymarket::PolymarketClient;
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
@@ -251,7 +252,7 @@ impl PgPortfolio {
     }
 
     /// Build aggregate copy-trading stats for the /stats command.
-    pub async fn stats_summary_copy(&self) -> Result<String> {
+    pub async fn stats_summary_copy(&self, pm: &PolymarketClient) -> Result<String> {
         let (trader_rows, open_bets) = self.collect_trader_rows().await?;
 
         let total_bankroll: f64 = trader_rows.iter().map(|r| r.bankroll).sum();
@@ -266,7 +267,7 @@ impl PgPortfolio {
             .count();
 
         let (unrealized, exposure) = if open_count > 0 {
-            let (_, copy) = self.live_unrealized().await;
+            let (_, copy) = self.live_unrealized(pm).await;
             copy
         } else {
             (0.0, 0.0)

@@ -12,6 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::config::CopyTradingConfig;
 use crate::scanner::copy_trader::CopyTraderMonitor;
 use crate::telegram::notifier::TelegramNotifier;
+use polymarket_common::polymarket::PolymarketClient;
 use polymarket_common::storage::postgres::PgPortfolio;
 
 pub struct AppState {
@@ -20,6 +21,8 @@ pub struct AppState {
     pub monitor: Arc<CopyTraderMonitor>,
     pub cfg: Arc<CopyTradingConfig>,
     pub http: reqwest::Client,
+    /// Gamma/CLOB market lookups (shares `http`).
+    pub pm: PolymarketClient,
     /// Producer end of the in-memory prune queue: permanently-failed chat_ids
     /// from broadcasts are pushed here for the prune worker to deactivate.
     pub fail_tx: UnboundedSender<Vec<String>>,
