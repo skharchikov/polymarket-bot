@@ -32,26 +32,14 @@ pub fn gate(route: &Route, is_owner: bool) -> Result<(), &'static str> {
 
 const OUTDATED: &str = "This button is outdated — /start";
 const FAILED: &str = "⚠️ Something went wrong";
-const TOAST_MAX: usize = 200;
 
-/// Plain-text form of an HTML line for a toast: tags removed, entities decoded, capped.
-pub fn strip_tags(s: &str) -> String {
-    let mut out = String::new();
-    let mut in_tag = false;
-    for c in s.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
-        }
+/// Slow owner actions answer the tap immediately with this toast.
+pub fn answer_first_toast(route: &Route) -> Option<&'static str> {
+    match route {
+        Route::Follow { .. } => Some("⏳ Following…"),
+        Route::Unfollow { confirm: true, .. } => Some("⏳ Unfollowing…"),
+        _ => None,
     }
-    let out = out
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&");
-    out.chars().take(TOAST_MAX).collect()
 }
 
 async fn toast(
@@ -81,26 +69,34 @@ pub async fn handle_tap(
     if let Err(msg) = gate(&route, is_owner) {
         return toast(notifier, callback_id, Some(msg)).await;
     }
+    // Follow / unfollow hit the network and the DB, so answer the tap first
+    // (a late answer shows a spinner then "query is too old"); the outcome is
+    // reported as a line on the re-rendered card.
+    let toast_first = answer_first_toast(&route);
+    if let Some(t) = toast_first {
+        toast(notifier, callback_id, Some(t)).await;
+    }
     // Owner-only state changes happen here, then the trader card is rendered.
-    let mut done_toast: Option<String> = None;
+    // `note` is an HTML line appended to the card (slow routes only).
+    let mut note: Option<String> = None;
     match &route {
         Route::Follow { wallet, .. } => match state.portfolio.get_trader_by_wallet(wallet).await {
             Ok(Some(t)) if t.active => {
                 let name = t
                     .username
                     .unwrap_or_else(|| short_wallet(wallet).to_string());
-                done_toast = Some(strip_tags(&format!("Already following {name}")));
+                note = Some(format!("Already following {}", html::escape(&name)));
             }
             Ok(_) => match follow_trader(state, wallet).await {
-                Ok(msg) => done_toast = Some(strip_tags(&msg)),
+                Ok(msg) => note = Some(msg),
                 Err(e) => {
                     tracing::warn!(err = format!("{e:#}"), "Follow from tap failed");
-                    return toast(notifier, callback_id, Some(FAILED)).await;
+                    note = Some(format!("{FAILED} — follow failed, try again"));
                 }
             },
             Err(e) => {
                 tracing::warn!(err = format!("{e:#}"), "Follow lookup failed");
-                return toast(notifier, callback_id, Some(FAILED)).await;
+                note = Some(format!("{FAILED} — follow failed, try again"));
             }
         },
         Route::Unfollow {
@@ -109,16 +105,16 @@ pub async fn handle_tap(
             ..
         } => match state.portfolio.get_trader_by_wallet(wallet).await {
             Ok(Some(t)) if t.active => match unfollow_trader(state, wallet).await {
-                Ok(msg) => done_toast = Some(strip_tags(&msg)),
+                Ok(msg) => note = Some(msg),
                 Err(e) => {
                     tracing::warn!(err = format!("{e:#}"), "Unfollow from tap failed");
-                    return toast(notifier, callback_id, Some(FAILED)).await;
+                    note = Some(format!("{FAILED} — unfollow failed, try again"));
                 }
             },
-            Ok(_) => done_toast = Some("Not following this trader".to_string()),
+            Ok(_) => note = Some("Not following this trader".to_string()),
             Err(e) => {
                 tracing::warn!(err = format!("{e:#}"), "Unfollow lookup failed");
-                return toast(notifier, callback_id, Some(FAILED)).await;
+                note = Some(format!("{FAILED} — unfollow failed, try again"));
             }
         },
         _ => {}
@@ -128,22 +124,31 @@ pub async fn handle_tap(
         is_owner,
     };
     let ctx = ScreenCtx { state };
+    let answered = toast_first.is_some();
     match render(&route, &viewer, &ctx).await {
-        Ok(screen) => {
+        Ok(mut screen) => {
+            if let Some(n) = &note {
+                screen.text = format!("{}\n\n{n}", screen.text);
+            }
             if let Err(e) = notifier.edit_card(chat_id, message_id, &screen).await {
                 tracing::warn!(err = format!("{e:#}"), "Failed to edit card on tap");
-                let t = done_toast.as_deref().unwrap_or(FAILED);
-                return toast(notifier, callback_id, Some(t)).await;
+                if !answered {
+                    toast(notifier, callback_id, Some(FAILED)).await;
+                }
+                return;
             }
-            toast(notifier, callback_id, done_toast.as_deref()).await;
+            if !answered {
+                toast(notifier, callback_id, None).await;
+            }
         }
-        Err(e) if done_toast.is_none() && e.is::<BetMissing>() => {
+        Err(e) if !answered && e.is::<BetMissing>() => {
             toast(notifier, callback_id, Some("This bet no longer exists")).await;
         }
         Err(e) => {
             tracing::warn!(err = format!("{e:#}"), "Failed to render screen");
-            let t = done_toast.as_deref().unwrap_or(FAILED);
-            toast(notifier, callback_id, Some(t)).await;
+            if !answered {
+                toast(notifier, callback_id, Some(FAILED)).await;
+            }
         }
     }
 }
@@ -172,7 +177,7 @@ pub async fn handle_command(cmd: &str, chat_id: &str, full_text: &str, state: &A
             } else {
                 let arg = full_text.split_whitespace().nth(1).unwrap_or("");
                 if arg.is_empty() {
-                    "Usage: <code>/follow &lt;wallet_address&gt;</code>\n\nTip: use /leaderboard to browse top traders — wallet addresses are shown there for easy copy.".to_string()
+                    "Usage: <code>/follow &lt;wallet_address&gt;</code>\n\nTip: browse /leaderboard and tap a trader to follow.".to_string()
                 } else {
                     match follow_trader(state, arg).await {
                         Ok(msg) => msg,
@@ -285,6 +290,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn slow_routes_answer_first() {
+        let w = "0x1234567890abcdef1234567890abcdef12345678".to_string();
+        let from = super::super::routes::Origin::Followed;
+        assert_eq!(
+            answer_first_toast(&Route::Follow {
+                wallet: w.clone(),
+                from
+            }),
+            Some("⏳ Following…")
+        );
+        assert_eq!(
+            answer_first_toast(&Route::Unfollow {
+                wallet: w.clone(),
+                from,
+                confirm: true
+            }),
+            Some("⏳ Unfollowing…")
+        );
+        assert_eq!(
+            answer_first_toast(&Route::Unfollow {
+                wallet: w,
+                from,
+                confirm: false
+            }),
+            None
+        );
+        assert_eq!(answer_first_toast(&Route::Home), None);
+    }
+
+    #[test]
     fn commands_map_to_routes() {
         assert_eq!(command_route("start"), Some(Route::Home));
         assert_eq!(command_route("help"), Some(Route::Home));
@@ -309,17 +344,6 @@ mod tests {
         assert_eq!(gate(&uf, false), Err("🔒 Owner only"));
         assert_eq!(gate(&Route::Admin, false), Err("🔒 Owner only"));
         assert_eq!(gate(&Route::Home, false), Ok(()));
-    }
-
-    #[test]
-    fn strip_tags_makes_plain_toast() {
-        assert_eq!(
-            strip_tags(
-                "✅ Now following <b>A&amp;B</b> (<code>0x1234...</code>)\n💰 Bankroll: €100"
-            ),
-            "✅ Now following A&B (0x1234...)\n💰 Bankroll: €100"
-        );
-        assert_eq!(strip_tags(&"x".repeat(300)).chars().count(), 200);
     }
 
     #[test]

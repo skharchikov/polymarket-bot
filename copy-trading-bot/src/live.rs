@@ -70,8 +70,9 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
         &cfg.telegram_chat_id,
         BotKind::Copy,
     ));
-    if let Err(e) = notifier
-        .set_commands(
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        notifier.set_commands(
             &[
                 ("start", "Main menu"),
                 ("stats", "Portfolio statistics"),
@@ -85,22 +86,29 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
                 ("unfollow", "Unfollow a trader (owner)"),
                 ("subscribers", "List subscribers (owner)"),
             ],
-        )
-        .await
+        ),
+    )
+    .await
     {
-        tracing::warn!(err = format!("{e:#}"), "set_commands failed (non-fatal)");
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(err = format!("{e:#}"), "set_commands failed (non-fatal)"),
+        Err(_) => tracing::warn!("set_commands timed out after 10s (non-fatal)"),
     }
-    if let Err(e) = notifier
-        .set_descriptions(
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        notifier.set_descriptions(
             "Copies top Polymarket traders and reports every trade.",
             "Polymarket copy-trading results",
-        )
-        .await
+        ),
+    )
+    .await
     {
-        tracing::warn!(
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(
             err = format!("{e:#}"),
             "set_descriptions failed (non-fatal)"
-        );
+        ),
+        Err(_) => tracing::warn!("set_descriptions timed out after 10s (non-fatal)"),
     }
     let Some(pool) = polymarket_common::storage::connect::connect_or_alert(
         &cfg.database_url,
