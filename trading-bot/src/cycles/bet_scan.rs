@@ -43,21 +43,10 @@ pub async fn bet_scan_cycle(
         "Starting bet scan..."
     );
 
-    let mut skip_ids = portfolio.open_bet_market_ids().await?;
-    // Skip markets rejected in the last 6h (avoid wasting LLM calls)
-    let rejected_ids = portfolio.recently_rejected_market_ids(6).await?;
-    // Skip markets we already bet on and resolved
-    let resolved_ids = portfolio.resolved_bet_market_ids().await?;
-    skip_ids.extend(rejected_ids);
-    skip_ids.extend(resolved_ids);
-    // Skip markets belonging to events we already have ML bets on (copy bets don't block ML)
-    let skip_event_slugs = portfolio.open_ml_bet_event_slugs().await?;
+    let skip = super::scan_skip_set(portfolio).await?;
     let past_bets = portfolio.learning_summary().await?;
 
-    match scanner
-        .scan(&skip_ids, &skip_event_slugs, &past_bets, seen_headlines)
-        .await
-    {
+    match scanner.scan(&skip, &past_bets, seen_headlines).await {
         Ok(result) => {
             stats.scans_completed.fetch_add(1, Ordering::Relaxed);
             stats

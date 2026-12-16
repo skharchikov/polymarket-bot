@@ -6,9 +6,28 @@ pub use alerts::alert_loop;
 pub use bet_scan::bet_scan_cycle;
 pub use housekeeping::housekeeping_cycle;
 
+use crate::rules::SkipSet;
 use crate::scanner::live::{CorrelationDecision, LiveScanner};
 use crate::storage::portfolio::BetSide;
 use crate::storage::postgres::PgPortfolio;
+
+/// Skip set for the scheduled scan: open, recently rejected (6h) and resolved
+/// markets, plus events with an open ML bet (copy bets don't block ML).
+pub(super) async fn scan_skip_set(portfolio: &PgPortfolio) -> anyhow::Result<SkipSet> {
+    let mut market_ids: std::collections::HashSet<String> =
+        portfolio.open_bet_market_ids().await?.into_iter().collect();
+    market_ids.extend(portfolio.recently_rejected_market_ids(6).await?);
+    market_ids.extend(portfolio.resolved_bet_market_ids().await?);
+    let event_slugs = portfolio
+        .open_ml_bet_event_slugs()
+        .await?
+        .into_iter()
+        .collect();
+    Ok(SkipSet {
+        market_ids,
+        event_slugs,
+    })
+}
 
 /// Runs the LLM portfolio correlation check for a slice of candidates against
 /// currently open bets and recently blocked signals. Returns one decision per
