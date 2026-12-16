@@ -203,12 +203,13 @@ pub async fn housekeeping_cycle(
                             "🚨 <b>Early Exit</b> ({strat_label} {strat})\n\n\
                              📋 {question}\n\
                              🎲 Side: <b>{side}</b> — {shares:.1} shares @ <code>{entry:.1}¢</code> → <code>{now:.1}¢</code>\n\
-                             💡 Reason: {reason}\n\
+                             💡 Reason: {reason_html}\n\
                              💵 PnL: <code>€{pnl:+.2}</code>\n\n\
                              💰 Strategy bankroll: <code>€{bankroll:.2}</code>\n\
                              📊 Strategy: {sw}W/{sl}L <code>€{sp:+.2}</code> | All: {wins}W/{losses}L <code>€{total_pnl:+.2}</code>",
                             strat = html::escape(&r.strategy),
                             question = html::i(&r.question),
+                            reason_html = html::escape(&reason),
                             side = side_emoji,
                             shares = r.shares,
                             entry = r.entry_price * 100.0,
