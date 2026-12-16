@@ -29,8 +29,6 @@ const CLOB_API: &str = "https://clob.polymarket.com";
 pub enum SignalSource {
     XgBoost,
     LlmConsensus,
-    #[allow(dead_code)] // no longer read by the alert card; kept for source parity
-    CopyTrade,
 }
 
 impl SignalSource {
@@ -38,13 +36,11 @@ impl SignalSource {
         match self {
             Self::XgBoost => "xgboost",
             Self::LlmConsensus => "llm_consensus",
-            Self::CopyTrade => "copy_trade",
         }
     }
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // volume/combined_lr/news_matched_count fed the old alert text
 pub struct Signal {
     pub market_id: String,
     pub question: String,
@@ -56,13 +52,16 @@ pub struct Signal {
     pub kelly_size: f64,
     pub reasoning: String,
     pub end_date: Option<String>,
+    #[allow(dead_code)] // fed the old alert text; alert cards no longer read it
     pub volume: f64,
     pub polymarket_url: String,
     /// Bayesian prior (market price) before update
     pub prior: f64,
     /// Combined likelihood ratio from all agents
+    #[allow(dead_code)] // fed the old alert text; alert cards no longer read it
     pub combined_lr: f64,
     /// Number of news items matched to this market
+    #[allow(dead_code)] // fed the old alert text; alert cards no longer read it
     pub news_matched_count: usize,
     pub context: BetContext,
     /// Whether this signal came from XGBoost or LLM

@@ -8,6 +8,7 @@ use crate::scanner::live::LiveScanner;
 use crate::storage::portfolio::BetSide;
 use crate::storage::postgres::PgPortfolio;
 use crate::telegram::notifier::TelegramNotifier;
+use crate::telegram::routes::Route;
 use polymarket_common::telegram::keyboard::{Button, Keyboard};
 use polymarket_common::telegram::screen::Screen;
 use polymarket_common::telegram::{delivery, html};
@@ -83,8 +84,8 @@ pub async fn housekeeping_cycle(
         let screen = Screen {
             text: report,
             keyboard: Keyboard::new().row(vec![
-                Button::cb("🎯 Open bets", "v1:open:0"),
-                Button::cb("📊 Portfolio", "v1:pf"),
+                Button::cb("🎯 Open bets", Route::Open { page: 0 }.to_data()),
+                Button::cb("📊 Portfolio", Route::Portfolio.to_data()),
             ]),
         };
         let resp = notifier.broadcast_card(&subs, |_| screen.clone()).await;

@@ -6,13 +6,24 @@ use polymarket_common::telegram::{callback, cards};
 pub enum Route {
     Home,
     Portfolio,
-    Open { page: usize },
-    Bet { id: i32, expanded: bool, alert: bool },
+    Open {
+        page: usize,
+    },
+    Bet {
+        id: i32,
+        expanded: bool,
+        alert: bool,
+    },
     Model,
     Health,
     Admin,
-    Pause { strategy: String, confirm: bool },
-    Resume { strategy: String },
+    Pause {
+        strategy: String,
+        confirm: bool,
+    },
+    Resume {
+        strategy: String,
+    },
     Subscribers,
 }
 

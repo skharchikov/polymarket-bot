@@ -64,14 +64,6 @@ impl BotKind {
     }
 }
 
-/// Result of a broadcast: chats we reached, and chats that permanently failed
-/// (to be deactivated by the prune worker). Transient failures are omitted.
-#[derive(Debug, Default)]
-pub struct BroadcastResponse {
-    pub sent: Vec<String>,
-    pub failed: Vec<String>,
-}
-
 /// Disclaimer appended to the last chunk of every message (HTML).
 const FOOTER: &str = "\n\n<i>This is not financial advice. Do your own research.</i>";
 
@@ -186,37 +178,6 @@ impl TelegramNotifier {
         self.send_to(&self.chat_id, message).await
     }
 
-    /// Send to owner + all subscribers. Pure send: reports which chats succeeded
-    /// and which PERMANENTLY failed (blocked / chat not found). It does NOT touch
-    /// the DB — the caller routes `failed` to the prune worker. Transient failures
-    /// (rate-limit / server error) are kept (not reported as failed) and retried
-    /// on the next broadcast.
-    pub async fn broadcast(
-        &self,
-        subscribers: &[(String, Option<String>)],
-        message: &str,
-    ) -> BroadcastResponse {
-        let _ = self.send(message).await; // owner
-        let mut resp = BroadcastResponse::default();
-        for (id, username) in subscribers {
-            if id == &self.chat_id {
-                continue;
-            }
-            let label = username.as_deref().unwrap_or("unknown");
-            match self.send_to_classified(id, message).await {
-                Ok(()) => resp.sent.push(id.clone()),
-                Err(SendError::Permanent(body)) => {
-                    tracing::debug!(chat_id = %id, username = label, body = %body, "Permanent Telegram failure");
-                    resp.failed.push(id.clone());
-                }
-                Err(SendError::Transient(body)) => {
-                    tracing::warn!(chat_id = %id, username = label, err = %body, "Transient send failure (kept)");
-                }
-            }
-        }
-        resp
-    }
-
     /// POST a JSON body to a Bot API method; returns the parsed JSON on success.
     async fn post_card(
         &self,
@@ -316,48 +277,6 @@ impl TelegramNotifier {
         resp
     }
 
-    /// Send to one chat, returning a typed error that says whether the failure
-    /// is permanent (prune the chat) or transient (keep it).
-    async fn send_to_classified(
-        &self,
-        chat_id: &str,
-        message: &str,
-    ) -> std::result::Result<(), SendError> {
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
-        let chunks = split_message(message, 4096 - FOOTER.len());
-
-        for (i, chunk) in chunks.iter().enumerate() {
-            let text = if i == chunks.len() - 1 {
-                format!("{chunk}{FOOTER}")
-            } else {
-                chunk.to_string()
-            };
-            let resp = match self
-                .client
-                .post(&url)
-                .json(&SendMessagePayload {
-                    chat_id,
-                    text: &text,
-                    parse_mode: "HTML",
-                    disable_web_page_preview: true,
-                })
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => return Err(SendError::Transient(e.to_string())),
-            };
-            if !resp.status().is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                let code = serde_json::from_str::<serde_json::Value>(&body)
-                    .ok()
-                    .and_then(|v| v["error_code"].as_i64());
-                return Err(classify_telegram_error(code, &body));
-            }
-        }
-        Ok(())
-    }
-
     pub async fn send_to(&self, chat_id: &str, message: &str) -> Result<()> {
         let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
         let chunks = split_message(message, 4096 - FOOTER.len());
@@ -394,11 +313,6 @@ impl TelegramNotifier {
         Ok(())
     }
 
-    /// Send a GIF animation to a chat.
-    pub async fn send_animation(&self, chat_id: &str, gif_url: &str) -> Result<()> {
-        self.send_animation_reply(chat_id, gif_url, None).await
-    }
-
     /// Send a GIF, optionally as a reply to `reply_to`.
     pub async fn send_animation_reply(
         &self,
@@ -433,20 +347,6 @@ impl TelegramNotifier {
             tracing::warn!(chat_id, body, "Telegram sendAnimation failed");
         }
         Ok(())
-    }
-
-    /// Send a GIF to owner + all subscribers.
-    pub async fn broadcast_animation(
-        &self,
-        subscribers: &[(String, Option<String>)],
-        gif_url: &str,
-    ) {
-        let _ = self.send_animation(&self.chat_id, gif_url).await;
-        for (id, _) in subscribers {
-            if id != &self.chat_id {
-                let _ = self.send_animation(id, gif_url).await;
-            }
-        }
     }
 
     /// Long-poll for updates (commands and button taps). Blocks up to ~25 s
@@ -743,7 +643,8 @@ mod tests {
 
     #[test]
     fn classify_narrowed_400s() {
-        let bad_button = r#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_DATA_INVALID"}"#;
+        let bad_button =
+            r#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_DATA_INVALID"}"#;
         assert!(matches!(
             classify_telegram_error(Some(400), bad_button),
             SendError::Transient(_)

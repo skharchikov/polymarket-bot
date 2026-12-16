@@ -333,7 +333,6 @@ mod tests {
         }
     }
 
-
     fn sample_bet() -> Bet {
         Bet {
             id: 5,

@@ -14,6 +14,7 @@ use crate::storage::portfolio::{BetSide, NewBet};
 use crate::storage::postgres::PgPortfolio;
 use crate::strategy::StrategyProfile;
 use crate::telegram::notifier::TelegramNotifier;
+use crate::telegram::routes::Route;
 use polymarket_common::telegram::keyboard::{Button, Keyboard};
 use polymarket_common::telegram::screen::Screen;
 use polymarket_common::telegram::{delivery, html};
@@ -104,7 +105,15 @@ pub async fn alert_loop(
             if !bet.url.is_empty() {
                 buttons.push(Button::url("🔗 Polymarket", bet.url.clone()));
             }
-            buttons.push(Button::cb("🎯 Bet card", format!("v1:bet:{}", bet.id)));
+            buttons.push(Button::cb(
+                "🎯 Bet card",
+                Route::Bet {
+                    id: bet.id,
+                    expanded: false,
+                    alert: false,
+                }
+                .to_data(),
+            ));
             let screen = Screen {
                 text: msg,
                 keyboard: Keyboard::new().row(buttons),

@@ -147,15 +147,9 @@ pub fn bet_card(bet: &Bet, expanded: bool, alert: bool) -> Screen {
         buttons.push(Button::url("🔗 Polymarket", bet.url.clone()));
     }
     if expanded {
-        buttons.push(Button::cb(
-            "▲ Less",
-            bet_route_data(bet.id, false, alert),
-        ));
+        buttons.push(Button::cb("▲ Less", bet_route_data(bet.id, false, alert)));
     } else {
-        buttons.push(Button::cb(
-            "🧠 Why?",
-            bet_route_data(bet.id, true, alert),
-        ));
+        buttons.push(Button::cb("🧠 Why?", bet_route_data(bet.id, true, alert)));
     }
 
     Screen {
@@ -426,11 +420,7 @@ mod tests {
         b.resolved = true;
         b.won = Some(true);
         b.pnl = Some(12.4);
-        assert!(
-            bet_card(&b, false, false)
-                .text
-                .contains("✅ WON +€12.40")
-        );
+        assert!(bet_card(&b, false, false).text.contains("✅ WON +€12.40"));
     }
 
     #[test]
@@ -452,11 +442,7 @@ mod tests {
             price: 0.4,
             size_usd: 10.0,
         });
-        assert!(
-            bet_card(&b, false, false)
-                .text
-                .contains("👤 al&lt;ice&gt;")
-        );
+        assert!(bet_card(&b, false, false).text.contains("👤 al&lt;ice&gt;"));
     }
 
     #[test]
