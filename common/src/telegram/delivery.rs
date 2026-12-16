@@ -25,6 +25,11 @@ pub fn plan_close(recipients: &[String], cards: &[(String, i64)]) -> Vec<(String
         .collect()
 }
 
+/// 40 ms between API calls keeps mass sends at or under 25 msg/s.
+async fn pace() {
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+}
+
 /// Owner first, then subscribers, deduplicated.
 fn recipients(owner: &str, subs: &[(String, Option<String>)]) -> Vec<String> {
     let mut out = vec![owner.to_string()];
@@ -88,15 +93,37 @@ pub async fn deliver_close(
     extra: Option<&str>,
     gif: Option<&str>,
 ) -> Vec<String> {
+    let bet_id = r.bet_id;
     let subs = portfolio
         .telegram_subscribers(bot)
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                err = format!("{e:#}"),
+                bet_id,
+                "Failed to load subscribers for close"
+            );
+            Vec::new()
+        });
     let cards = portfolio
-        .cards_for(bot, kind, r.bet_id)
+        .cards_for(bot, kind, bet_id)
         .await
-        .unwrap_or_default();
-    let bet = portfolio.bet_by_id(r.bet_id).await.unwrap_or_default();
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                err = format!("{e:#}"),
+                bet_id,
+                "Failed to load recorded cards"
+            );
+            Vec::new()
+        });
+    let bet = portfolio.bet_by_id(bet_id).await.unwrap_or_else(|e| {
+        tracing::warn!(
+            err = format!("{e:#}"),
+            bet_id,
+            "Failed to reload bet for stamping"
+        );
+        None
+    });
     let stamped = bet.as_ref().map(|b| bet_card(b, false, BET_ROUTE));
     let result = Screen {
         text: close_text(r, exit_price, extra),
@@ -105,10 +132,7 @@ pub async fn deliver_close(
 
     let mut failed = Vec::new();
     let plan = plan_close(&recipients(notifier.owner_chat_id(), &subs), &cards);
-    for (i, (chat, card)) in plan.iter().enumerate() {
-        if i > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        }
+    for (chat, card) in plan.iter() {
         let mut chat_failed = |e: &SendError| {
             if let SendError::Permanent(_) = e
                 && !notifier.is_owner(chat)
@@ -120,16 +144,24 @@ pub async fn deliver_close(
             && let Err(e) = notifier.edit_card(chat, *mid, screen).await
         {
             tracing::warn!(chat_id = %chat, err = %e, "Card stamp edit failed");
+            pace().await;
+        } else if card.is_some() && stamped.is_some() {
+            pace().await;
         }
         if let Err(e) = notifier.send_card(chat, &result, *card).await {
             tracing::warn!(chat_id = %chat, err = %e, "Close message failed");
             chat_failed(&e);
+            pace().await;
             continue;
         }
+        pace().await;
         if let Some(url) = gif
             && let Err(e) = notifier.send_animation_reply(chat, url, *card).await
         {
             tracing::warn!(chat_id = %chat, err = format!("{e:#}"), "Victory GIF failed");
+            pace().await;
+        } else if gif.is_some() {
+            pace().await;
         }
     }
     failed
