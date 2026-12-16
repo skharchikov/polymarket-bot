@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
-use super::portfolio::{Bet, BetContext, BetSide, CopyRef, NewBet};
+use super::portfolio::{Bet, BetContext, BetSide, CopyRef, Ledger, NewBet};
 
 /// A signal that was evaluated but didn't pass the scanner gate.
 #[derive(Debug, Clone)]
@@ -432,12 +432,9 @@ impl PgPortfolio {
             }
             let copy_resolved: Vec<_> = resolved
                 .iter()
-                .filter(|b| b.strategy.starts_with("copy:"))
+                .filter(|b| b.ledger() == Ledger::Copy)
                 .collect();
-            let copy_open = open
-                .iter()
-                .filter(|b| b.strategy.starts_with("copy:"))
-                .count();
+            let copy_open = open.iter().filter(|b| b.ledger() == Ledger::Copy).count();
             let copy_wins = copy_resolved.iter().filter(|b| b.won == Some(true)).count();
             let copy_losses = copy_resolved
                 .iter()
@@ -498,7 +495,7 @@ impl PgPortfolio {
         let all_open = self.open_bets().await?;
         let open: Vec<_> = all_open
             .iter()
-            .filter(|b| b.strategy.starts_with("copy:") == copy_only)
+            .filter(|b| (b.ledger() == Ledger::Copy) == copy_only)
             .collect();
 
         let empty_msg = if copy_only {
@@ -552,7 +549,7 @@ impl PgPortfolio {
         let mut copy_exposure = 0.0_f64;
 
         for (bet, yes_price) in open.iter().zip(prices) {
-            let is_copy = bet.strategy.starts_with("copy:");
+            let is_copy = bet.ledger() == Ledger::Copy;
             if is_copy {
                 copy_exposure += bet.cost;
             } else {
@@ -907,21 +904,21 @@ impl PgPortfolio {
         .fetch_one(&mut *tx)
         .await?;
 
-        // Batch update: deduct bankrolls and increment signal counters in one query
-        let strat_bankroll_key = format!("bankroll:{}", bet.strategy);
-        let strat_signals_key = format!("signals_sent_today:{}", bet.strategy);
+        // Deduct bankrolls and increment signal counters in one query. The
+        // ledger decides whether the global keys move (ML) or not (copy).
+        let ledger = Ledger::of_strategy(&bet.strategy);
         let total_deduction = bet.cost + bet.fee;
         sqlx::query(
             "UPDATE portfolio SET \
                value_f64 = CASE \
-                 WHEN key IN ($1, 'bankroll') THEN value_f64 - $2 \
-                 WHEN key IN ($3, 'signals_sent_today') THEN value_f64 + 1 \
+                 WHEN key = ANY($1) THEN value_f64 - $2 \
+                 WHEN key = ANY($3) THEN value_f64 + 1 \
                END \
-             WHERE key IN ($1, 'bankroll', $3, 'signals_sent_today')",
+             WHERE key = ANY($1) OR key = ANY($3)",
         )
-        .bind(&strat_bankroll_key)
+        .bind(ledger.debit_keys(&bet.strategy))
         .bind(total_deduction)
-        .bind(&strat_signals_key)
+        .bind(ledger.signal_keys(&bet.strategy))
         .execute(&mut *tx)
         .await?;
 
@@ -939,73 +936,6 @@ impl PgPortfolio {
 
         tx.commit().await?;
 
-        Ok(row.0)
-    }
-
-    /// Place a copy-trade bet. Same row insert but only touches per-strategy
-    /// bankroll/signal counters — the global counters stay untouched so the
-    /// daily limits are not polluted.
-    #[tracing::instrument(skip(self, bet), fields(market_id = %bet.market_id, strategy = %bet.strategy))]
-    pub async fn place_copy_bet(&self, bet: &NewBet) -> Result<i32> {
-        let side_str = match bet.side {
-            BetSide::Yes => "Yes",
-            BetSide::No => "No",
-        };
-        let copy_ref_json = bet
-            .copy_ref
-            .as_ref()
-            .map(|c| serde_json::to_value(c).unwrap_or_default());
-
-        let mut tx = self.pool.begin().await?;
-
-        let row: (i32,) = sqlx::query_as(
-            "INSERT INTO bets (market_id, question, side, entry_price, slipped_price, shares, cost, fee_paid, \
-             estimated_prob, confidence, edge, kelly_size, reasoning, end_date, context, strategy, source, url, event_slug, copy_ref, category) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) RETURNING id",
-        )
-        .bind(&bet.market_id)
-        .bind(&bet.question)
-        .bind(side_str)
-        .bind(bet.entry_price)
-        .bind(bet.slipped_price)
-        .bind(bet.shares)
-        .bind(bet.cost)
-        .bind(bet.fee)
-        .bind(bet.estimated_prob)
-        .bind(bet.confidence)
-        .bind(bet.edge)
-        .bind(bet.kelly_size)
-        .bind(&bet.reasoning)
-        .bind(bet.end_date.as_deref())
-        .bind::<Option<serde_json::Value>>(None)
-        .bind(&bet.strategy)
-        .bind(&bet.source)
-        .bind(&bet.url)
-        .bind(bet.event_slug.as_deref())
-        .bind(copy_ref_json)
-        .bind(bet.category.as_deref())
-        .fetch_one(&mut *tx)
-        .await?;
-
-        // Only per-strategy bankroll and signal counter — no global counters
-        let strat_bankroll_key = format!("bankroll:{}", bet.strategy);
-        let strat_signals_key = format!("signals_sent_today:{}", bet.strategy);
-        let total_deduction = bet.cost + bet.fee;
-        sqlx::query(
-            "UPDATE portfolio SET \
-               value_f64 = CASE \
-                 WHEN key = $1 THEN value_f64 - $2 \
-                 WHEN key = $3 THEN value_f64 + 1 \
-               END \
-             WHERE key IN ($1, $3)",
-        )
-        .bind(&strat_bankroll_key)
-        .bind(total_deduction)
-        .bind(&strat_signals_key)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
         Ok(row.0)
     }
 
@@ -1104,9 +1034,9 @@ impl PgPortfolio {
             .await?;
 
         // Credit the global bankroll ONLY for ML strategies. Copy-trade bets are
-        // fully separate from the ML bot: place_copy_bet never debits global, so
+        // fully separate from the ML bot: placing one never debits global, so
         // crediting it here would inflate it (this was the source of the drift).
-        if !strategy.starts_with("copy:") {
+        if Ledger::of_strategy(&strategy).touches_global() {
             sqlx::query("UPDATE portfolio SET value_f64 = value_f64 + $1 WHERE key = 'bankroll'")
                 .bind(net_payout)
                 .execute(&mut *tx)
@@ -1241,8 +1171,8 @@ impl PgPortfolio {
             .await?;
 
         // Credit the global bankroll ONLY for ML strategies (copy is fully
-        // separate — place_copy_bet never debits global). See resolve_bet.
-        if !r.strategy.starts_with("copy:") {
+        // separate — placing never debits global). See resolve_bet.
+        if Ledger::of_strategy(&r.strategy).touches_global() {
             sqlx::query("UPDATE portfolio SET value_f64 = value_f64 + $1 WHERE key = 'bankroll'")
                 .bind(net_payout)
                 .execute(&mut *tx)

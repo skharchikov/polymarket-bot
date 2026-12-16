@@ -5,7 +5,7 @@ use crate::state::AppState;
 use crate::strategy;
 use polymarket_common::format;
 use polymarket_common::metrics;
-use polymarket_common::storage::portfolio::BetSide;
+use polymarket_common::storage::portfolio::{BetSide, Ledger};
 
 /// Curated victory GIFs sent on winning bets.
 const VICTORY_GIFS: &[&str] = &[
@@ -133,7 +133,7 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
         .open_bets()
         .await?
         .into_iter()
-        .filter(|b| !b.strategy.starts_with("copy:"))
+        .filter(|b| b.ledger() == Ledger::Ml)
         .collect();
     if !open_bets.is_empty() {
         let mut views = Vec::new();

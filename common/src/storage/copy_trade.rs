@@ -263,7 +263,7 @@ impl PgPortfolio {
 
         let open_count = open_bets
             .iter()
-            .filter(|b| b.strategy.starts_with("copy:"))
+            .filter(|b| b.ledger() == crate::storage::portfolio::Ledger::Copy)
             .count();
 
         let (unrealized, exposure) = if open_count > 0 {
