@@ -1,5 +1,5 @@
 use super::screen::{Screen, Viewer};
-use super::update::{Update, parse_updates};
+use super::update::{Update, orphan_callback_ids, parse_updates};
 use anyhow::{Context, Result};
 use reqwest::Client;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -442,7 +442,24 @@ impl TelegramNotifier {
         .await;
 
         match result {
+            Ok(json) if !poll_response_ok(&json) => {
+                tracing::warn!(
+                    error_code = json["error_code"].as_i64(),
+                    description = json["description"].as_str(),
+                    "Telegram getUpdates returned ok=false"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                vec![]
+            }
             Ok(json) => {
+                for id in orphan_callback_ids(&json) {
+                    if let Err(e) = self
+                        .answer_callback(&id, Some("This button is outdated — /start"))
+                        .await
+                    {
+                        tracing::warn!(err = format!("{e:#}"), "Failed to answer orphan callback");
+                    }
+                }
                 let (updates, max_id) = parse_updates(&json);
                 if let Some(id) = max_id {
                     self.last_update_id.fetch_max(id, Ordering::Relaxed);
@@ -473,6 +490,11 @@ impl TelegramNotifier {
     pub fn is_owner_tap(&self, chat_id: &str, from_id: &str) -> bool {
         chat_id == self.chat_id && from_id == self.chat_id
     }
+}
+
+/// True when a Bot API response body reports success.
+fn poll_response_ok(json: &serde_json::Value) -> bool {
+    json["ok"].as_bool() == Some(true)
 }
 
 /// Split `text` into chunks of at most `max_chars` characters, breaking at
@@ -664,5 +686,15 @@ mod tests {
         assert!(n.is_owner_tap("42", "42"));
         assert!(!n.is_owner_tap("42", "7"));
         assert!(!n.is_owner_tap("7", "42"));
+    }
+
+    #[test]
+    fn poll_response_ok_detects_telegram_errors() {
+        let conflict = serde_json::json!({"ok": false, "error_code": 409,
+            "description": "Conflict: terminated by other getUpdates request"});
+        assert!(!poll_response_ok(&conflict));
+        assert!(poll_response_ok(
+            &serde_json::json!({"ok": true, "result": []})
+        ));
     }
 }

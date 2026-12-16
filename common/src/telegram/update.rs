@@ -45,6 +45,22 @@ pub fn parse_updates(json: &serde_json::Value) -> (Vec<Update>, Option<i64>) {
     (out, max_id)
 }
 
+/// Ids of `callback_query` updates that cannot become a `Tap` (no message or no
+/// data). They still need answering so the client's spinner stops.
+pub fn orphan_callback_ids(json: &serde_json::Value) -> Vec<String> {
+    json["result"]
+        .as_array()
+        .map(|updates| {
+            updates
+                .iter()
+                .filter(|u| u["callback_query"].is_object())
+                .filter(|u| parse_tap(&u["callback_query"]).is_none())
+                .filter_map(|u| u["callback_query"]["id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn parse_message(msg: &serde_json::Value) -> Option<Update> {
     let text = msg["text"].as_str()?;
     let chat_id = msg["chat"]["id"].as_i64()?.to_string();
@@ -95,9 +111,12 @@ mod tests {
                 "id": "cb1", "from": {"id": 42}, "data": "v1:home",
                 "message": {"message_id": 7, "chat": {"id": 42}}}},
             {"update_id": 101, "message": {"chat": {"id": 42}, "text": "hello"}},
+            {"update_id": 103, "callback_query": {
+                "id": "orphan1", "from": {"id": 42}, "data": "v1:home"}},
         ]});
+        assert_eq!(orphan_callback_ids(&fixture), vec!["orphan1".to_string()]);
         let (updates, max_id) = parse_updates(&fixture);
-        assert_eq!(max_id, Some(102));
+        assert_eq!(max_id, Some(103));
         assert_eq!(
             updates,
             vec![
