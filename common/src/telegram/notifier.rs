@@ -383,6 +383,16 @@ impl TelegramNotifier {
 
     /// Send a GIF animation to a chat.
     pub async fn send_animation(&self, chat_id: &str, gif_url: &str) -> Result<()> {
+        self.send_animation_reply(chat_id, gif_url, None).await
+    }
+
+    /// Send a GIF, optionally as a reply to `reply_to`.
+    pub async fn send_animation_reply(
+        &self,
+        chat_id: &str,
+        gif_url: &str,
+        reply_to: Option<i64>,
+    ) -> Result<()> {
         let url = format!(
             "https://api.telegram.org/bot{}/sendAnimation",
             self.bot_token
@@ -390,6 +400,14 @@ impl TelegramNotifier {
         let form = reqwest::multipart::Form::new()
             .text("chat_id", chat_id.to_string())
             .text("animation", gif_url.to_string());
+        let form = match reply_to {
+            Some(id) => form.text(
+                "reply_parameters",
+                serde_json::json!({"message_id": id, "allow_sending_without_reply": true})
+                    .to_string(),
+            ),
+            None => form,
+        };
         let resp = self
             .client
             .post(&url)

@@ -21,6 +21,7 @@ pub struct RejectedSignal {
 /// Returned from resolve_bet with all context needed for a rich Telegram message.
 #[allow(dead_code)]
 pub struct ResolvedBet {
+    pub bet_id: i32,
     pub question: String,
     pub side: BetSide,
     pub won: bool,
@@ -1147,6 +1148,7 @@ impl PgPortfolio {
         let strat_pnl: f64 = strat_resolved.iter().filter_map(|b| b.pnl).sum();
 
         Ok(Some(ResolvedBet {
+            bet_id,
             question,
             side,
             won: bet_won,
@@ -1285,6 +1287,7 @@ impl PgPortfolio {
         let strat_pnl: f64 = strat_resolved.iter().filter_map(|b| b.pnl).sum();
 
         Ok(Some(ResolvedBet {
+            bet_id: r.id,
             question: r.question,
             side,
             won: bet_won,

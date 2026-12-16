@@ -254,6 +254,7 @@ mod tests {
 
     fn resolved(question: &str) -> ResolvedBet {
         ResolvedBet {
+            bet_id: 1,
             question: question.into(),
             side: BetSide::No,
             won: true,
