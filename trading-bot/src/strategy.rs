@@ -1,5 +1,6 @@
-use crate::pricing::kelly::fractional_kelly;
-use crate::scanner::live::{Signal, SignalSource};
+use crate::scanner::live::Signal;
+use polymarket_common::pricing::kelly::fractional_kelly;
+use polymarket_common::signal::SignalSource;
 
 /// A strategy profile with its own risk parameters and bankroll.
 #[derive(Debug, Clone)]
@@ -149,7 +150,7 @@ pub fn source_icon(source: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::portfolio::{BetContext, BetSide};
+    use polymarket_common::storage::portfolio::{BetContext, BetSide};
 
     fn test_signal(edge: f64, confidence: f64, price: f64, prob: f64) -> Signal {
         Signal {

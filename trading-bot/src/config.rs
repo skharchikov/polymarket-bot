@@ -411,7 +411,7 @@ mod tests {
     #[test]
     fn ws_gate_rejects_yes_by_default() {
         use crate::rules::{GateInput, gate};
-        use crate::storage::portfolio::BetSide;
+        use polymarket_common::storage::portfolio::BetSide;
         // Clears every WS threshold except the YES block.
         let i = GateInput {
             side: BetSide::Yes,

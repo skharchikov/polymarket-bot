@@ -5,15 +5,15 @@ use std::time::Duration;
 use tokio::sync::{RwLock, mpsc};
 
 use crate::config::AppConfig;
-use crate::format;
 use crate::live::broadcast;
-use crate::metrics;
 use crate::scanner::live::LiveScanner;
 use crate::scanner::ws::ActivityAlert;
-use crate::storage::portfolio::{BetSide, NewBet};
-use crate::storage::postgres::PgPortfolio;
 use crate::strategy::StrategyProfile;
 use crate::telegram::notifier::TelegramNotifier;
+use polymarket_common::format;
+use polymarket_common::metrics;
+use polymarket_common::storage::portfolio::{BetSide, NewBet};
+use polymarket_common::storage::postgres::PgPortfolio;
 
 pub async fn alert_loop(
     mut alert_rx: mpsc::Receiver<ActivityAlert>,
