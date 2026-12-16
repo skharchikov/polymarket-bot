@@ -9,6 +9,7 @@ use crate::config::CopyTradingConfig;
 use crate::cycles;
 use crate::metrics;
 use crate::scanner::copy_trader::CopyTraderMonitor;
+use crate::scanner::leaderboard_cache::{LEADERBOARD_TTL, LeaderboardCache};
 use crate::state::AppState;
 use crate::storage::postgres::PgPortfolio;
 use crate::telegram::notifier::{BotKind, TelegramNotifier};
@@ -129,6 +130,7 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
         monitor: Arc::clone(&monitor),
         cfg: Arc::clone(&cfg),
         http,
+        leaderboard: LeaderboardCache::new(LEADERBOARD_TTL),
         fail_tx,
     });
 

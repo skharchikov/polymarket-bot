@@ -108,63 +108,8 @@ pub async fn handle_command(
                 if arg.is_empty() {
                     "Usage: <code>/follow &lt;wallet_address&gt;</code>\n\nTip: use /leaderboard to browse top traders — wallet addresses are shown there for easy copy.".to_string()
                 } else {
-                    let wallet = arg.to_string();
-                    let short = &wallet[..8.min(wallet.len())];
-                    let strat_key = format!("copy:{short}");
-                    if let Err(e) = portfolio
-                        .ensure_key(
-                            &format!("bankroll:{strat_key}"),
-                            COPY_TRADER_STARTING_BANKROLL,
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            err = format!("{e:#}"),
-                            "Failed to init copy trader bankroll"
-                        );
-                    }
-                    if let Err(e) = portfolio
-                        .ensure_key(
-                            &format!("starting_bankroll:{strat_key}"),
-                            COPY_TRADER_STARTING_BANKROLL,
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            err = format!("{e:#}"),
-                            "Failed to init copy trader starting bankroll"
-                        );
-                    }
-                    let stats = fetch_trader_stats(http, &wallet, "ALL")
-                        .await
-                        .ok()
-                        .flatten();
-                    let mut username = stats.as_ref().and_then(|s| s.username.clone());
-                    if username.is_none() {
-                        username = fetch_trader_username(http, &wallet).await;
-                    }
-                    let display = username.as_deref().unwrap_or(short);
-                    let (rank, pnl, volume) = stats
-                        .as_ref()
-                        .map(|s| (s.rank, Some(s.pnl), Some(s.volume)))
-                        .unwrap_or((None, None, None));
-                    match portfolio
-                        .add_followed_trader(
-                            &wallet,
-                            username.as_deref(),
-                            "manual",
-                            rank,
-                            pnl,
-                            volume,
-                        )
-                        .await
-                    {
-                        Ok(()) => format!(
-                            "✅ Now following <b>{}</b> (<code>{}...</code>)\n💰 Bankroll: €{:.0}",
-                            html::escape(display),
-                            html::escape(short),
-                            COPY_TRADER_STARTING_BANKROLL
-                        ),
+                    match follow_trader(state, arg).await {
+                        Ok(msg) => msg,
                         Err(e) => format!("⚠️ Failed to follow: {}", html::escape(&e.to_string())),
                     }
                 }
@@ -178,11 +123,8 @@ pub async fn handle_command(
                 if arg.is_empty() {
                     "Usage: <code>/unfollow &lt;wallet_address&gt;</code>".to_string()
                 } else {
-                    match portfolio.deactivate_trader(arg).await {
-                        Ok(()) => {
-                            let short = &arg[..8.min(arg.len())];
-                            format!("✅ Unfollowed <code>{}...</code>", html::escape(short))
-                        }
+                    match unfollow_trader(state, arg).await {
+                        Ok(msg) => msg,
                         Err(e) => {
                             format!("⚠️ Failed to unfollow: {}", html::escape(&e.to_string()))
                         }
@@ -201,5 +143,96 @@ pub async fn handle_command(
                  /help — this message"
             .to_string(),
         _ => format!("❓ Unknown command: /{}\nTry /help", html::escape(cmd)),
+    }
+}
+
+/// First 8 characters of a wallet (char-safe: never splits a UTF-8 sequence).
+fn short_wallet(wallet: &str) -> &str {
+    wallet
+        .char_indices()
+        .nth(8)
+        .map_or(wallet, |(i, _)| &wallet[..i])
+}
+
+/// Follow `wallet`: init bankroll keys, look up stats/username, persist, and
+/// return the HTML confirmation line. Does not check ownership; callers gate.
+///
+/// # Errors
+///
+/// Returns an error if the trader cannot be stored.
+pub async fn follow_trader(state: &AppState, wallet: &str) -> anyhow::Result<String> {
+    let portfolio = state.portfolio.as_ref();
+    let http = &state.http;
+    let short = short_wallet(wallet);
+    let strat_key = format!("copy:{short}");
+    if let Err(e) = portfolio
+        .ensure_key(
+            &format!("bankroll:{strat_key}"),
+            COPY_TRADER_STARTING_BANKROLL,
+        )
+        .await
+    {
+        tracing::warn!(
+            err = format!("{e:#}"),
+            "Failed to init copy trader bankroll"
+        );
+    }
+    if let Err(e) = portfolio
+        .ensure_key(
+            &format!("starting_bankroll:{strat_key}"),
+            COPY_TRADER_STARTING_BANKROLL,
+        )
+        .await
+    {
+        tracing::warn!(
+            err = format!("{e:#}"),
+            "Failed to init copy trader starting bankroll"
+        );
+    }
+    let stats = fetch_trader_stats(http, wallet, "ALL").await.ok().flatten();
+    let mut username = stats.as_ref().and_then(|s| s.username.clone());
+    if username.is_none() {
+        username = fetch_trader_username(http, wallet).await;
+    }
+    let display = username.as_deref().unwrap_or(short);
+    let (rank, pnl, volume) = stats
+        .as_ref()
+        .map(|s| (s.rank, Some(s.pnl), Some(s.volume)))
+        .unwrap_or((None, None, None));
+    portfolio
+        .add_followed_trader(wallet, username.as_deref(), "manual", rank, pnl, volume)
+        .await?;
+    Ok(format!(
+        "✅ Now following <b>{}</b> (<code>{}...</code>)\n💰 Bankroll: €{:.0}",
+        html::escape(display),
+        html::escape(short),
+        COPY_TRADER_STARTING_BANKROLL
+    ))
+}
+
+/// Unfollow `wallet` and return the HTML confirmation line. Does not check
+/// ownership; callers gate.
+///
+/// # Errors
+///
+/// Returns an error if the trader cannot be deactivated.
+pub async fn unfollow_trader(state: &AppState, wallet: &str) -> anyhow::Result<String> {
+    state.portfolio.deactivate_trader(wallet).await?;
+    Ok(format!(
+        "✅ Unfollowed <code>{}...</code>",
+        html::escape(short_wallet(wallet))
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_wallet;
+
+    #[test]
+    fn short_wallet_is_char_safe() {
+        assert_eq!(short_wallet("0x1234567890"), "0x123456");
+        assert_eq!(short_wallet("0x12"), "0x12");
+        assert_eq!(short_wallet(""), "");
+        assert_eq!(short_wallet("ééééééééééé"), "éééééééé");
     }
 }
