@@ -1419,6 +1419,15 @@ impl PgPortfolio {
             .await
     }
 
+    /// Fetch one bet by id; `None` if it does not exist.
+    pub async fn bet_by_id(&self, id: i32) -> Result<Option<Bet>> {
+        let row: Option<BetRow> = sqlx::query_as("SELECT * FROM bets WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.into_bet()))
+    }
+
     async fn fetch_bets(&self, query: &'static str) -> Result<Vec<Bet>> {
         let rows: Vec<BetRow> = sqlx::query_as(query).fetch_all(&self.pool).await?;
         Ok(rows.into_iter().map(|r| r.into_bet()).collect())

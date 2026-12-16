@@ -13,7 +13,9 @@ use crate::scanner::ws::{ActivityAlert, MarketWatcher};
 use crate::storage::postgres::PgPortfolio;
 use crate::strategy::StrategyProfile;
 use crate::telegram::notifier::{BotKind, TelegramNotifier};
+use crate::telegram::screens::ScreenCtx;
 use polymarket_common::telegram::html;
+use polymarket_common::telegram::screen::Viewer;
 use polymarket_common::telegram::update::Update;
 
 /// Curated victory GIFs sent on winning bets.
@@ -360,12 +362,6 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
         }
     });
 
-    // Shared HTTP client for commands that need outbound requests (e.g. /leaderboard).
-    let cmd_http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .expect("failed to build command HTTP client");
-
     // Spawn Telegram command polling loop
     let cmd_portfolio = Arc::clone(&portfolio);
     let cmd_notifier = Arc::clone(&notifier);
@@ -381,7 +377,6 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
                 let stats = Arc::clone(&cmd_stats);
                 let scanner = Arc::clone(&cmd_scanner);
                 let cfg = Arc::clone(&cmd_cfg);
-                let http = cmd_http.clone();
                 tokio::spawn(async move {
                     match update {
                         Update::Command {
@@ -389,7 +384,7 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
                             cmd,
                             username,
                             first_name,
-                            text,
+                            ..
                         } => {
                             // Track the user; notify the owner on a brand-new join.
                             match portfolio
@@ -428,40 +423,80 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
                                 chat_id = chat_id.as_str(),
                                 "Handling Telegram command"
                             );
-                            let reply = crate::telegram::commands::handle_command(
-                                &cmd,
-                                &chat_id,
-                                &text,
-                                first_name.as_deref(),
-                                &portfolio,
-                                &notifier,
-                                &scanner,
-                                &http,
-                                &cfg,
-                                &stats,
-                                &cmd_start,
-                            )
-                            .await;
-
-                            if let Err(e) = notifier.send_to(&chat_id, &reply).await {
-                                tracing::warn!(
-                                    err = format!("{e:#}"),
-                                    chat_id = chat_id.as_str(),
-                                    "Failed to reply to command"
-                                );
+                            let sctx = ScreenCtx {
+                                portfolio: &portfolio,
+                                scanner: &scanner,
+                                cfg: &cfg,
+                                stats: &stats,
+                                start: cmd_start,
+                            };
+                            let viewer = Viewer {
+                                is_owner: notifier.is_owner(&chat_id),
+                                chat_id: chat_id.clone(),
+                            };
+                            match crate::telegram::commands::command_route(&cmd) {
+                                Some(route) => {
+                                    match crate::telegram::screens::render(&route, &viewer, &sctx)
+                                        .await
+                                    {
+                                        Ok(screen) => {
+                                            if let Err(e) =
+                                                notifier.send_card(&chat_id, &screen, None).await
+                                            {
+                                                tracing::warn!(
+                                                    err = format!("{e:#}"),
+                                                    chat_id = chat_id.as_str(),
+                                                    "Failed to send command card"
+                                                );
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                err = format!("{e:#}"),
+                                                "Failed to render command screen"
+                                            );
+                                            let _ = notifier
+                                                .send_to(&chat_id, "⚠️ Something went wrong")
+                                                .await;
+                                        }
+                                    }
+                                }
+                                None => {
+                                    let reply = crate::telegram::commands::unknown_reply(&cmd);
+                                    if let Err(e) = notifier.send_to(&chat_id, &reply).await {
+                                        tracing::warn!(
+                                            err = format!("{e:#}"),
+                                            chat_id = chat_id.as_str(),
+                                            "Failed to reply to command"
+                                        );
+                                    }
+                                }
                             }
                         }
-                        Update::Tap { callback_id, .. } => {
-                            // Real routing arrives with the screens; answer so the spinner stops.
-                            if let Err(e) = notifier
-                                .answer_callback(
-                                    &callback_id,
-                                    Some("This button is outdated — /start"),
-                                )
-                                .await
-                            {
-                                tracing::warn!(err = format!("{e:#}"), "Failed to answer callback");
-                            }
+                        Update::Tap {
+                            callback_id,
+                            chat_id,
+                            from_id,
+                            message_id,
+                            data,
+                        } => {
+                            let sctx = ScreenCtx {
+                                portfolio: &portfolio,
+                                scanner: &scanner,
+                                cfg: &cfg,
+                                stats: &stats,
+                                start: cmd_start,
+                            };
+                            crate::telegram::commands::handle_tap(
+                                &notifier,
+                                &sctx,
+                                &callback_id,
+                                &chat_id,
+                                &from_id,
+                                message_id,
+                                &data,
+                            )
+                            .await;
                         }
                     }
                 });

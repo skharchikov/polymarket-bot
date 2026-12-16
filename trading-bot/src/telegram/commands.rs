@@ -1,101 +1,80 @@
-//! Telegram command dispatch: maps bot command strings to reply strings.
+//! Telegram command and tap dispatch.
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::Instant;
-
-use crate::config::AppConfig;
-use crate::live::ScanStats;
-use crate::scanner::live::LiveScanner;
-use crate::storage::postgres::PgPortfolio;
-use crate::telegram::notifier::TelegramNotifier;
 use polymarket_common::telegram::html;
+use polymarket_common::telegram::screen::Viewer;
 
-/// Dispatch a single Telegram command and return the reply string.
-///
-/// All arguments are borrowed — no long-lived state is mutated here.
-#[allow(clippy::too_many_arguments)]
-pub async fn handle_command(
-    cmd: &str,
-    _chat_id: &str,
-    _full_text: &str,
-    first_name: Option<&str>,
-    portfolio: &PgPortfolio,
-    _notifier: &TelegramNotifier,
-    scanner: &LiveScanner,
-    _http: &reqwest::Client,
-    _cfg: &AppConfig,
-    stats: &Arc<ScanStats>,
-    start: &Instant,
-) -> String {
+use super::notifier::TelegramNotifier;
+use super::routes::Route;
+use super::screens::{BetMissing, ScreenCtx, render};
+
+/// Map a typed command to the screen it opens; `None` for unknown commands.
+pub fn command_route(cmd: &str) -> Option<Route> {
     match cmd {
-        "start" => {
-            let name = first_name.unwrap_or("there");
-            format!(
-                "👋 Hi {}! I'm the Polymarket Signal Bot.\n\n\
-                 Commands:\n\
-                 /stats — portfolio statistics\n\
-                 /open — open positions\n\
-                 /brier — model accuracy\n\
-                 /health — bot health\n\
-                 /help — show commands",
-                html::escape(name)
-            )
+        "start" | "help" => Some(Route::Home),
+        "stats" => Some(Route::Portfolio),
+        "open" => Some(Route::Open { page: 0 }),
+        "brier" => Some(Route::Model),
+        "health" => Some(Route::Health),
+        _ => None,
+    }
+}
+
+/// Plain-text reply for a command that has no screen.
+pub fn unknown_reply(cmd: &str) -> String {
+    format!("❓ Unknown command: /{}\nTry /help", html::escape(cmd))
+}
+
+const OUTDATED: &str = "This button is outdated — /start";
+
+async fn toast(notifier: &TelegramNotifier, callback_id: &str, text: Option<&str>) {
+    if let Err(e) = notifier.answer_callback(callback_id, text).await {
+        tracing::warn!(err = format!("{e:#}"), "Failed to answer callback");
+    }
+}
+
+/// Handle one button tap: parse, gate owner routes, re-render the message in place.
+pub async fn handle_tap(
+    notifier: &TelegramNotifier,
+    ctx: &ScreenCtx<'_>,
+    callback_id: &str,
+    chat_id: &str,
+    from_id: &str,
+    message_id: i64,
+    data: &str,
+) {
+    let Some(route) = Route::parse(data) else {
+        return toast(notifier, callback_id, Some(OUTDATED)).await;
+    };
+    let is_owner = notifier.is_owner_tap(chat_id, from_id);
+    if route.is_owner_only() && !is_owner {
+        return toast(notifier, callback_id, Some("🔒 Owner only")).await;
+    }
+    // Task 9 replaces these placeholders with real screens.
+    if matches!(
+        route,
+        Route::Pause { .. } | Route::Resume { .. } | Route::Subscribers
+    ) {
+        return toast(notifier, callback_id, Some("Coming soon")).await;
+    }
+    let viewer = Viewer {
+        chat_id: chat_id.to_string(),
+        is_owner,
+    };
+    match render(&route, &viewer, ctx).await {
+        Ok(screen) => {
+            if let Err(e) = notifier.edit_card(chat_id, message_id, &screen).await {
+                tracing::warn!(err = format!("{e:#}"), "Failed to edit card on tap");
+                return toast(notifier, callback_id, Some("⚠️ Something went wrong")).await;
+            }
+            toast(notifier, callback_id, None).await;
         }
-        "stats" => match portfolio.stats_summary_ml_only().await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(err = format!("{e:#}"), "Failed to build stats");
-                "⚠️ Failed to load stats".to_string()
-            }
-        },
-        "open" => match portfolio.open_bets_summary().await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(err = format!("{e:#}"), "Failed to build open bets");
-                "⚠️ Failed to load open bets".to_string()
-            }
-        },
-        "brier" => match portfolio.brier_summary().await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(err = format!("{e:#}"), "Failed to build brier");
-                "⚠️ Failed to load model accuracy".to_string()
-            }
-        },
-        "health" => {
-            let uptime = start.elapsed();
-            let hours = uptime.as_secs() / 3600;
-            let mins = (uptime.as_secs() % 3600) / 60;
-            let scans = stats.scans_completed.load(Ordering::Relaxed);
-            let mkts = stats.markets_scanned.load(Ordering::Relaxed);
-            let sigs = stats.signals_found.load(Ordering::Relaxed);
-            let news = stats.news_new.load(Ordering::Relaxed);
-            let model_line = match scanner.model_age_secs().await {
-                Some(age) => {
-                    let h = (age / 3600.0) as u64;
-                    let m = ((age % 3600.0) / 60.0) as u64;
-                    format!("\n🧠 Model age: {h}h {m}m")
-                }
-                None => "\n🧠 Model: unavailable".to_string(),
-            };
-            format!(
-                "🏥 <b>Bot Health</b>\n\n\
-                 ⏱ Uptime: {hours}h {mins}m\n\
-                 🔄 Scans completed: {scans}\n\
-                 🔍 Markets scanned: {mkts}\n\
-                 📡 Signals found: {sigs}\n\
-                 📰 News processed: {news}{model_line}",
-            )
+        Err(e) if e.is::<BetMissing>() => {
+            toast(notifier, callback_id, Some("This bet no longer exists")).await;
         }
-        "help" => "📖 <b>Commands</b>\n\n\
-                 /stats — portfolio statistics\n\
-                 /open — open positions\n\
-                 /brier — model accuracy\n\
-                 /health — bot health & uptime\n\
-                 /help — this message"
-            .to_string(),
-        _ => format!("❓ Unknown command: /{}\nTry /help", html::escape(cmd)),
+        Err(e) => {
+            tracing::warn!(err = format!("{e:#}"), "Failed to render screen");
+            toast(notifier, callback_id, Some("⚠️ Something went wrong")).await;
+        }
     }
 }
 
@@ -103,20 +82,19 @@ pub async fn handle_command(
 mod tests {
     use super::*;
 
-    fn _assert_handle_command_is_async() {
-        fn _check<T: std::future::Future>(_: T) {}
-        fn _dummy(
-            p: &PgPortfolio,
-            n: &TelegramNotifier,
-            s: &LiveScanner,
-            h: &reqwest::Client,
-            c: &AppConfig,
-            st: &Arc<ScanStats>,
-            i: &Instant,
-        ) {
-            _check(handle_command(
-                "help", "0", "/help", None, p, n, s, h, c, st, i,
-            ));
-        }
+    #[test]
+    fn commands_map_to_routes() {
+        assert_eq!(command_route("start"), Some(Route::Home));
+        assert_eq!(command_route("help"), Some(Route::Home));
+        assert_eq!(command_route("stats"), Some(Route::Portfolio));
+        assert_eq!(command_route("open"), Some(Route::Open { page: 0 }));
+        assert_eq!(command_route("brier"), Some(Route::Model));
+        assert_eq!(command_route("health"), Some(Route::Health));
+        assert_eq!(command_route("nope"), None);
+    }
+
+    #[test]
+    fn unknown_reply_escapes() {
+        assert!(unknown_reply("<b>").contains("&lt;b&gt;"));
     }
 }
