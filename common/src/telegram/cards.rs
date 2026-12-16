@@ -139,37 +139,67 @@ pub fn bet_card(bet: &Bet, expanded: bool, route_prefix: &str) -> Screen {
     }
 }
 
-/// Body of the resolution / early-exit message. `extra` is an optional
-/// already-HTML line appended at the end (callers escape it).
-pub fn close_text(r: &ResolvedBet, exited: bool, extra: Option<&str>) -> String {
+/// Body of the resolution / early-exit message.
+///
+/// `exit_price == None` renders a resolution. `Some(p)` renders an early exit
+/// and shows `p * 100` after the arrow; the old message displayed the raw
+/// `current` YES price for both sides, so callers pass that same value.
+/// `extra` is an already-HTML line (callers escape it): for exits it takes
+/// the old Reason line's place, for resolutions it is appended at the end.
+pub fn close_text(r: &ResolvedBet, exit_price: Option<f64>, extra: Option<&str>) -> String {
     let side = match r.side {
         BetSide::Yes => "🟢 YES",
         BetSide::No => "🔴 NO",
     };
+    let strat_label = strategy_label(&r.strategy);
+    let strat = html::escape(&r.strategy);
+    let question = html::i(&one_line(&r.question));
+    let footer = format!(
+        "💰 Strategy bankroll: <code>€{:.2}</code>\n\
+         📊 Strategy: {}W/{}L <code>€{:+.2}</code> | All: {}W/{}L <code>€{:+.2}</code>",
+        r.bankroll,
+        r.strat_wins,
+        r.strat_losses,
+        r.strat_pnl,
+        r.total_wins,
+        r.total_losses,
+        r.total_pnl,
+    );
+
+    if let Some(now) = exit_price {
+        let mut msg = format!(
+            "🚨 <b>Early Exit</b> ({strat_label} {strat})\n\n\
+             📋 {question}\n\
+             🎲 Side: <b>{side}</b> — {:.1} shares @ <code>{:.1}¢</code> → <code>{:.1}¢</code>\n",
+            r.shares,
+            r.entry_price * 100.0,
+            now * 100.0,
+        );
+        if let Some(e) = extra {
+            msg.push_str(e);
+            msg.push('\n');
+        }
+        msg.push_str(&format!("💵 PnL: <code>€{:+.2}</code>\n\n{footer}", r.pnl));
+        return msg;
+    }
+
     let invested = r.cost + r.entry_fee;
     let roi = if invested > 0.0 {
         r.pnl / invested * 100.0
     } else {
         0.0
     };
-    let header = if exited {
-        "🚨 <b>Early Exit</b>".to_string()
-    } else if r.won {
-        "✅ <b>Bet WON</b>".to_string()
+    let (emoji, label) = if r.won {
+        ("✅", "WON")
     } else {
-        "❌ <b>Bet LOST</b>".to_string()
+        ("❌", "LOST")
     };
     let mut msg = format!(
-        "{header} ({} {})\n\n\
-         📋 {}\n\
+        "{emoji} <b>Bet {label}</b> ({strat_label} {strat})\n\n\
+         📋 {question}\n\
          🎲 Side: <b>{side}</b> — {:.1} shares @ <code>{:.1}¢</code>\n\
          {} Edge: <code>+{:.1}%</code> | Conf: <code>{:.0}%</code>\n\
-         💵 Stake: <code>€{:.2}</code> → PnL: <code>€{:+.2}</code> ({:+.0}%)\n\n\
-         💰 Strategy bankroll: <code>€{:.2}</code>\n\
-         📊 Strategy: {}W/{}L <code>€{:+.2}</code> | All: {}W/{}L <code>€{:+.2}</code>",
-        strategy_label(&r.strategy),
-        html::escape(&r.strategy),
-        html::i(&one_line(&r.question)),
+         💵 Stake: <code>€{:.2}</code> → PnL: <code>€{:+.2}</code> ({:+.0}%)\n\n{footer}",
         r.shares,
         r.entry_price * 100.0,
         source_icon(&r.source),
@@ -178,13 +208,6 @@ pub fn close_text(r: &ResolvedBet, exited: bool, extra: Option<&str>) -> String 
         r.cost,
         r.pnl,
         roi,
-        r.bankroll,
-        r.strat_wins,
-        r.strat_losses,
-        r.strat_pnl,
-        r.total_wins,
-        r.total_losses,
-        r.total_pnl,
     );
     if let Some(e) = extra {
         msg.push('\n');
@@ -386,15 +409,52 @@ mod tests {
     #[test]
     fn close_text_variants() {
         let r = resolved("A<B\nC");
-        let won = close_text(&r, false, None);
+        let won = close_text(&r, None, None);
         assert!(won.contains("<b>Bet WON</b>"));
         assert!(won.contains("<i>A&lt;B C</i>"));
         let mut l = resolved("q");
         l.won = false;
         l.pnl = -4.0;
-        assert!(close_text(&l, false, None).contains("<b>Bet LOST</b>"));
-        let ex = close_text(&r, true, Some("💡 Reason: stop"));
+        assert!(close_text(&l, None, None).contains("<b>Bet LOST</b>"));
+        let res = close_text(&r, None, Some("tail"));
+        assert!(res.ends_with("\ntail"));
+    }
+
+    #[test]
+    fn early_exit_close_text_layout() {
+        let r = resolved("q");
+        let ex = close_text(&r, Some(0.55), Some("💡 Reason: stop"));
         assert!(ex.contains("<b>Early Exit</b>"));
-        assert!(ex.ends_with("\n💡 Reason: stop"));
+        assert!(ex.contains("10.0 shares @ <code>40.0¢</code> → <code>55.0¢</code>"));
+        assert!(ex.contains(
+            "→ <code>55.0¢</code>\n💡 Reason: stop\n💵 PnL: <code>€+6.00</code>\n\n💰 Strategy bankroll"
+        ));
+        assert!(!ex.contains("Edge"));
+        assert!(!ex.contains("Stake"));
+    }
+
+    #[test]
+    fn money_negative_zero() {
+        assert_eq!(money(-0.004), "+€0.00");
+        assert_eq!(money(-8.0), "−€8.00");
+    }
+
+    #[test]
+    fn resolved_card_keeps_url_and_toggle() {
+        let mut b = bet();
+        b.resolved = true;
+        b.won = Some(true);
+        b.pnl = Some(1.0);
+        let c = bet_card(&b, false, "v1:bet");
+        assert!(
+            c.keyboard
+                .rows
+                .iter()
+                .flatten()
+                .any(|x| matches!(x, Button::Url { .. }))
+        );
+        assert!(cb_data(&c).contains(&("🧠 Why?".into(), "v1:bet:5:why".into())));
+        let e = bet_card(&b, true, "v1:bet");
+        assert!(cb_data(&e).contains(&("▲ Less".into(), "v1:bet:5".into())));
     }
 }
