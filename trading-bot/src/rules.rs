@@ -6,6 +6,8 @@ use std::collections::HashSet;
 use chrono::{DateTime, Duration, Utc};
 
 use crate::data::models::GammaMarket;
+use crate::pricing::kelly::fractional_kelly;
+use crate::storage::portfolio::BetSide;
 
 /// Static market-eligibility thresholds (see `AppConfig::market_filter`).
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +73,79 @@ pub fn check_market(
         return Err(MarketReject::PriceOutOfBand);
     }
     Ok(())
+}
+
+/// Per-path signal thresholds (see `AppConfig::{model_gate, news_gate, ws_gate}`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GateParams {
+    pub min_effective_edge: f64,
+    pub min_kelly: f64,
+    pub min_confidence: f64,
+    /// Reject YES-side signals (ADR 009: XGBoost only).
+    pub block_yes: bool,
+    pub min_bet_price: f64,
+}
+
+/// A priced estimate for the side we would bet on.
+#[derive(Debug, Clone)]
+pub struct GateInput {
+    pub side: BetSide,
+    pub edge: f64,
+    pub bet_price: f64,
+    pub bet_prob: f64,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gated {
+    pub kelly_size: f64,
+    pub effective_edge: f64,
+}
+
+/// Rejection with the reason text persisted to `rejected_signals`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GateReject {
+    pub reason: String,
+}
+
+/// Decide whether an estimate is good enough to bet on.
+/// Checks, in order: effective edge, Kelly size, confidence, YES block, entry price.
+pub fn gate(i: &GateInput, p: &GateParams) -> Result<Gated, GateReject> {
+    let kelly_size = fractional_kelly(i.bet_prob, i.bet_price, 1.0);
+    let effective_edge = i.edge * i.confidence;
+    let reject = |reason: String| Err(GateReject { reason });
+
+    if effective_edge < p.min_effective_edge {
+        return reject(format!(
+            "edge {:.1}% < {:.1}%",
+            effective_edge * 100.0,
+            p.min_effective_edge * 100.0
+        ));
+    }
+    if kelly_size <= p.min_kelly {
+        return reject(format!("kelly {:.3} < {:.3}", kelly_size, p.min_kelly));
+    }
+    if i.confidence < p.min_confidence {
+        return reject(format!(
+            "conf {:.0}% < {:.0}%",
+            i.confidence * 100.0,
+            p.min_confidence * 100.0
+        ));
+    }
+    if p.block_yes && i.side == BetSide::Yes {
+        return reject("xgboost_yes_blocked".to_string());
+    }
+    if i.bet_price < p.min_bet_price {
+        return reject(format!(
+            "bet_price {:.0}c < {:.0}c",
+            i.bet_price * 100.0,
+            p.min_bet_price * 100.0
+        ));
+    }
+    Ok(Gated {
+        kelly_size,
+        effective_edge,
+    })
 }
 
 fn expires_within(end_date: Option<&str>, max_days: i64, now: DateTime<Utc>) -> bool {
@@ -257,5 +332,150 @@ mod tests {
             check_market(&m, &params(), &scan_skip, now()),
             Err(MarketReject::Skipped)
         );
+    }
+
+    // ---- signal gate ----
+
+    fn model_gate() -> GateParams {
+        GateParams {
+            min_effective_edge: 0.02,
+            min_kelly: 0.02,
+            min_confidence: 0.25,
+            block_yes: true,
+            min_bet_price: 0.15,
+        }
+    }
+
+    fn no_input() -> GateInput {
+        GateInput {
+            side: BetSide::No,
+            edge: 0.20,
+            bet_price: 0.50,
+            bet_prob: 0.70,
+            confidence: 0.60,
+        }
+    }
+
+    fn reason(r: Result<Gated, GateReject>) -> String {
+        r.expect_err("expected rejection").reason
+    }
+
+    #[test]
+    fn gate_passes_and_returns_kelly() {
+        let g = gate(&no_input(), &model_gate()).unwrap();
+        assert_eq!(g.kelly_size, fractional_kelly(0.70, 0.50, 1.0));
+        assert_eq!(g.effective_edge, 0.20 * 0.60);
+    }
+
+    #[test]
+    fn gate_edge_reason() {
+        let i = GateInput {
+            confidence: 0.05,
+            ..no_input()
+        };
+        // conf 0.05 also fails the conf rule; edge is checked first.
+        assert_eq!(reason(gate(&i, &model_gate())), "edge 1.0% < 2.0%");
+    }
+
+    #[test]
+    fn gate_kelly_reason() {
+        let p = GateParams {
+            min_effective_edge: 0.0,
+            min_kelly: 0.05,
+            ..model_gate()
+        };
+        let i = GateInput {
+            bet_prob: 0.52,
+            bet_price: 0.50,
+            edge: 0.02,
+            confidence: 1.0,
+            ..no_input()
+        };
+        assert_eq!(reason(gate(&i, &p)), "kelly 0.040 < 0.050");
+    }
+
+    #[test]
+    fn gate_conf_reason() {
+        let i = GateInput {
+            confidence: 0.20,
+            edge: 0.40,
+            ..no_input()
+        };
+        assert_eq!(reason(gate(&i, &model_gate())), "conf 20% < 25%");
+    }
+
+    #[test]
+    fn gate_yes_blocked() {
+        let i = GateInput {
+            side: BetSide::Yes,
+            ..no_input()
+        };
+        assert_eq!(reason(gate(&i, &model_gate())), "xgboost_yes_blocked");
+        let p = GateParams {
+            block_yes: false,
+            ..model_gate()
+        };
+        assert!(gate(&i, &p).is_ok());
+    }
+
+    #[test]
+    fn gate_bet_price_reason() {
+        let i = GateInput {
+            bet_price: 0.10,
+            bet_prob: 0.40,
+            edge: 0.30,
+            ..no_input()
+        };
+        assert_eq!(reason(gate(&i, &model_gate())), "bet_price 10c < 15c");
+    }
+
+    #[test]
+    fn gate_edge_at_min_passes() {
+        let p = GateParams {
+            min_effective_edge: 0.125,
+            ..model_gate()
+        };
+        let i = GateInput {
+            edge: 0.25,
+            confidence: 0.5,
+            ..no_input()
+        };
+        assert!(gate(&i, &p).is_ok());
+    }
+
+    #[test]
+    fn gate_kelly_at_min_rejected() {
+        let p = GateParams {
+            min_effective_edge: 0.0,
+            min_kelly: 0.25,
+            ..model_gate()
+        };
+        let i = GateInput {
+            bet_prob: 0.625,
+            bet_price: 0.5,
+            ..no_input()
+        };
+        assert_eq!(reason(gate(&i, &p)), "kelly 0.250 < 0.250");
+    }
+
+    #[test]
+    fn gate_bet_price_at_min_passes() {
+        let i = GateInput {
+            bet_price: 0.15,
+            bet_prob: 0.45,
+            edge: 0.30,
+            ..no_input()
+        };
+        assert!(gate(&i, &model_gate()).is_ok());
+    }
+
+    #[test]
+    fn gate_order_edge_before_yes() {
+        let i = GateInput {
+            side: BetSide::Yes,
+            confidence: 0.05,
+            ..no_input()
+        };
+        assert_eq!(reason(gate(&i, &model_gate())), "edge 1.0% < 2.0%");
     }
 }
