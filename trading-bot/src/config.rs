@@ -222,11 +222,7 @@ impl AppConfig {
     pub fn load() -> Result<Self, confique::Error> {
         Self::builder().env().load()
     }
-}
 
-// TEMP(shared-entry-rules): allow until the scan paths call these (Task 4/5).
-#[allow(dead_code)]
-impl AppConfig {
     /// Market eligibility thresholds shared by every bet path.
     pub fn market_filter(&self) -> MarketFilterParams {
         MarketFilterParams {

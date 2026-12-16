@@ -21,7 +21,6 @@ mod cycles;
 mod live;
 // model is local so that sidecar and xgb modules are accessible via crate::model
 mod model;
-#[allow(dead_code)] // wired into scan paths in later tasks
 mod rules;
 mod scanner;
 mod strategy;
