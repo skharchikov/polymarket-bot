@@ -104,14 +104,23 @@ pub async fn maybe_send_daily_digest(state: &AppState) -> Result<DigestOutcome> 
             let followed: HashSet<String> = portfolio
                 .get_active_traders()
                 .await
-                .unwrap_or_default()
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        err = format!("{e:#}"),
+                        "Digest: failed to load followed traders"
+                    );
+                    Vec::new()
+                })
                 .into_iter()
                 .map(|t| t.proxy_wallet)
                 .collect();
             let subs = portfolio
                 .telegram_subscribers(state.notifier.bot_kind())
                 .await
-                .unwrap_or_default();
+                .unwrap_or_else(|e| {
+                    tracing::warn!(err = format!("{e:#}"), "Digest: failed to load subscribers");
+                    Vec::new()
+                });
             let resp = state
                 .notifier
                 .broadcast_card(&subs, |viewer| Screen {

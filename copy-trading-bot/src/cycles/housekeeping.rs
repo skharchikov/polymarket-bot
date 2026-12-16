@@ -49,10 +49,27 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
         }
     }
 
-    match portfolio.prune_cards(60).await {
-        Ok(n) if n > 0 => tracing::info!(removed = n, "Pruned old telegram card ids"),
-        Ok(_) => {}
-        Err(e) => tracing::warn!(err = format!("{e:#}"), "Failed to prune card ids"),
+    // Prune old card ids once per UTC day.
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let last_prune = portfolio
+        .get_text_pub("last_card_prune:copy")
+        .await
+        .unwrap_or_default();
+    if last_prune != today {
+        match portfolio.prune_cards(60).await {
+            Ok(n) => {
+                if n > 0 {
+                    tracing::info!(removed = n, "Pruned old telegram card ids");
+                }
+                if let Err(e) = portfolio
+                    .upsert_text_pub("last_card_prune:copy", &today)
+                    .await
+                {
+                    tracing::warn!(err = format!("{e:#}"), "Failed to record card prune date");
+                }
+            }
+            Err(e) => tracing::warn!(err = format!("{e:#}"), "Failed to prune card ids"),
+        }
     }
 
     tracing::info!(
