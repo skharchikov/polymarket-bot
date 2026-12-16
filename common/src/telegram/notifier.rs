@@ -1,4 +1,5 @@
 use super::screen::{Screen, Viewer};
+use super::update::{Update, parse_updates};
 use anyhow::{Context, Result};
 use reqwest::Client;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -417,66 +418,60 @@ impl TelegramNotifier {
         }
     }
 
-    /// Poll for new commands. Returns (chat_id, command, username, first_name, full_text).
-    pub async fn poll_commands(
-        &self,
-    ) -> Vec<(String, String, Option<String>, Option<String>, String)> {
+    /// Long-poll for updates (commands and button taps). Blocks up to ~25 s
+    /// server-side. On error, sleeps 3 s and returns empty.
+    pub async fn poll_updates(&self) -> Vec<Update> {
         let offset = self.last_update_id.load(Ordering::Relaxed);
         let url = format!("https://api.telegram.org/bot{}/getUpdates", self.bot_token);
-
         let body = serde_json::json!({
             "offset": offset + 1,
-            "timeout": 0,
-            "allowed_updates": ["message"],
+            "timeout": 25,
+            "allowed_updates": ["message", "callback_query"],
         });
 
-        let resp = match self.client.post(&url).json(&body).send().await {
-            Ok(r) => r,
+        let result = async {
+            let resp = self
+                .client
+                .post(&url)
+                .json(&body)
+                .timeout(std::time::Duration::from_secs(35))
+                .send()
+                .await?;
+            resp.json::<serde_json::Value>().await
+        }
+        .await;
+
+        match result {
+            Ok(json) => {
+                let (updates, max_id) = parse_updates(&json);
+                if let Some(id) = max_id {
+                    self.last_update_id.fetch_max(id, Ordering::Relaxed);
+                }
+                updates
+            }
             Err(e) => {
                 tracing::debug!(err = format!("{e:#}"), "Telegram poll failed");
-                return vec![];
-            }
-        };
-
-        let json: serde_json::Value = match resp.json().await {
-            Ok(v) => v,
-            Err(_) => return vec![],
-        };
-
-        let mut commands = vec![];
-
-        if let Some(updates) = json["result"].as_array() {
-            for update in updates {
-                if let Some(update_id) = update["update_id"].as_i64() {
-                    self.last_update_id.store(update_id, Ordering::Relaxed);
-                }
-
-                let msg = &update["message"];
-                let text = msg["text"].as_str().unwrap_or("");
-                let chat_id = msg["chat"]["id"].as_i64().map(|id| id.to_string());
-                let username = msg["from"]["username"].as_str().map(|s| s.to_string());
-                let first_name = msg["from"]["first_name"].as_str().map(|s| s.to_string());
-
-                if let Some(chat_id) = chat_id
-                    && let Some(cmd) = text.strip_prefix('/')
-                {
-                    let cmd = cmd.split_whitespace().next().unwrap_or("");
-                    // Strip @bot_name suffix (e.g. /stats@MyBot)
-                    let cmd = cmd.split('@').next().unwrap_or(cmd);
-                    if !cmd.is_empty() {
-                        commands.push((
-                            chat_id,
-                            cmd.to_lowercase(),
-                            username.clone(),
-                            first_name.clone(),
-                            text.to_string(),
-                        ));
-                    }
-                }
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                vec![]
             }
         }
+    }
 
-        commands
+    /// Acknowledge a button tap, optionally showing a toast.
+    pub async fn answer_callback(&self, callback_id: &str, toast: Option<&str>) -> Result<()> {
+        let mut body = serde_json::json!({ "callback_query_id": callback_id });
+        if let Some(t) = toast {
+            body["text"] = serde_json::json!(t);
+        }
+        self.post_card("answerCallbackQuery", &body)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("answerCallbackQuery failed: {e}"))
+    }
+
+    /// True when both the chat and the tapping user are the owner.
+    pub fn is_owner_tap(&self, chat_id: &str, from_id: &str) -> bool {
+        chat_id == self.chat_id && from_id == self.chat_id
     }
 }
 
@@ -661,5 +656,13 @@ mod tests {
     fn owner_chat_id_returned() {
         let n = TelegramNotifier::new("t", "42", BotKind::Trading);
         assert_eq!(n.owner_chat_id(), "42");
+    }
+
+    #[test]
+    fn owner_tap_requires_both_ids() {
+        let n = TelegramNotifier::new("t", "42", BotKind::Trading);
+        assert!(n.is_owner_tap("42", "42"));
+        assert!(!n.is_owner_tap("42", "7"));
+        assert!(!n.is_owner_tap("7", "42"));
     }
 }

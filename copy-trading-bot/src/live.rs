@@ -13,6 +13,7 @@ use crate::state::AppState;
 use crate::storage::postgres::PgPortfolio;
 use crate::telegram::notifier::{BotKind, TelegramNotifier};
 use polymarket_common::telegram::html;
+use polymarket_common::telegram::update::Update;
 
 /// Broadcast a message to the owner and all active subscribers.
 ///
@@ -142,57 +143,88 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
     let cmd_state = Arc::clone(&state);
     let command_loop = tokio::spawn(async move {
         loop {
-            let commands = cmd_state.notifier.poll_commands().await;
-            for (chat_id, cmd, username, first_name, full_text) in &commands {
-                match cmd_state
-                    .portfolio
-                    .upsert_telegram_user(
-                        cmd_state.notifier.bot_kind(),
-                        chat_id,
-                        username.as_deref(),
-                        first_name.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(true) => {
-                        let uname = username.as_deref().unwrap_or("—");
-                        let fname = first_name.as_deref().unwrap_or("—");
-                        let _ = cmd_state
-                            .notifier
-                            .send(&format!(
-                                "🆕 <b>New user joined</b>\n\n\
-                                 👤 {} (@{})\n\
-                                 🆔 <code>{chat_id}</code>",
-                                html::escape(fname),
-                                html::escape(uname)
-                            ))
+            for update in cmd_state.notifier.poll_updates().await {
+                let state = Arc::clone(&cmd_state);
+                tokio::spawn(async move {
+                    match update {
+                        Update::Command {
+                            chat_id,
+                            cmd,
+                            username,
+                            first_name,
+                            text,
+                        } => {
+                            match state
+                                .portfolio
+                                .upsert_telegram_user(
+                                    state.notifier.bot_kind(),
+                                    &chat_id,
+                                    username.as_deref(),
+                                    first_name.as_deref(),
+                                )
+                                .await
+                            {
+                                Ok(true) => {
+                                    let uname = username.as_deref().unwrap_or("—");
+                                    let fname = first_name.as_deref().unwrap_or("—");
+                                    let _ = state
+                                        .notifier
+                                        .send(&format!(
+                                            "🆕 <b>New user joined</b>\n\n\
+                                             👤 {} (@{})\n\
+                                             🆔 <code>{chat_id}</code>",
+                                            html::escape(fname),
+                                            html::escape(uname)
+                                        ))
+                                        .await;
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    tracing::warn!(
+                                        err = format!("{e:#}"),
+                                        "Failed to upsert telegram user"
+                                    )
+                                }
+                            }
+
+                            tracing::info!(
+                                cmd = cmd.as_str(),
+                                chat_id = chat_id.as_str(),
+                                "Handling Telegram command"
+                            );
+                            let reply = crate::telegram::commands::handle_command(
+                                &cmd,
+                                &chat_id,
+                                &text,
+                                first_name.as_deref(),
+                                &state,
+                            )
                             .await;
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        tracing::warn!(err = format!("{e:#}"), "Failed to upsert telegram user")
-                    }
-                }
 
-                tracing::info!(cmd = cmd.as_str(), chat_id, "Handling Telegram command");
-                let reply = crate::telegram::commands::handle_command(
-                    cmd,
-                    chat_id,
-                    full_text,
-                    first_name.as_deref(),
-                    &cmd_state,
-                )
-                .await;
-
-                if let Err(e) = cmd_state.notifier.send_to(chat_id, &reply).await {
-                    tracing::warn!(
-                        err = format!("{e:#}"),
-                        chat_id = chat_id,
-                        "Failed to reply to command"
-                    );
-                }
+                            if let Err(e) = state.notifier.send_to(&chat_id, &reply).await {
+                                tracing::warn!(
+                                    err = format!("{e:#}"),
+                                    chat_id = chat_id.as_str(),
+                                    "Failed to reply to command"
+                                );
+                            }
+                        }
+                        Update::Tap { callback_id, .. } => {
+                            // Real routing arrives with the screens; answer so the spinner stops.
+                            if let Err(e) = state
+                                .notifier
+                                .answer_callback(
+                                    &callback_id,
+                                    Some("This button is outdated — /start"),
+                                )
+                                .await
+                            {
+                                tracing::warn!(err = format!("{e:#}"), "Failed to answer callback");
+                            }
+                        }
+                    }
+                });
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
         }
     });
 
