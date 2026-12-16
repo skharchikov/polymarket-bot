@@ -504,6 +504,45 @@ impl TelegramNotifier {
             .map_err(|e| anyhow::anyhow!("answerCallbackQuery failed: {e}"))
     }
 
+    /// Register the `/` command menu: `commands` for everyone, and
+    /// `commands + owner_only` for the owner chat (skipped when `owner_only` is empty).
+    pub async fn set_commands(
+        &self,
+        commands: &[(&str, &str)],
+        owner_only: &[(&str, &str)],
+    ) -> Result<()> {
+        self.post_card("setMyCommands", &commands_payload(commands, None))
+            .await
+            .map_err(|e| anyhow::anyhow!("setMyCommands failed: {e}"))?;
+        if !owner_only.is_empty() {
+            let all: Vec<(&str, &str)> = commands.iter().chain(owner_only).copied().collect();
+            self.post_card(
+                "setMyCommands",
+                &commands_payload(&all, Some(&self.chat_id)),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("setMyCommands (owner) failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Set the bot's long description and short (profile) description.
+    pub async fn set_descriptions(&self, description: &str, short: &str) -> Result<()> {
+        self.post_card(
+            "setMyDescription",
+            &serde_json::json!({ "description": description }),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("setMyDescription failed: {e}"))?;
+        self.post_card(
+            "setMyShortDescription",
+            &serde_json::json!({ "short_description": short }),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("setMyShortDescription failed: {e}"))?;
+        Ok(())
+    }
+
     /// True when both the chat and the tapping user are the owner.
     pub fn is_owner_tap(&self, chat_id: &str, from_id: &str) -> bool {
         chat_id == self.chat_id && from_id == self.chat_id
@@ -511,6 +550,22 @@ impl TelegramNotifier {
 }
 
 /// True when a Bot API response body reports success.
+/// Build a `setMyCommands` body; `scope_chat` limits it to one chat.
+pub(crate) fn commands_payload(
+    commands: &[(&str, &str)],
+    scope_chat: Option<&str>,
+) -> serde_json::Value {
+    let list: Vec<_> = commands
+        .iter()
+        .map(|(c, d)| serde_json::json!({ "command": c, "description": d }))
+        .collect();
+    let mut body = serde_json::json!({ "commands": list });
+    if let Some(chat) = scope_chat {
+        body["scope"] = serde_json::json!({ "type": "chat", "chat_id": chat });
+    }
+    body
+}
+
 fn poll_response_ok(json: &serde_json::Value) -> bool {
     json["ok"].as_bool() == Some(true)
 }
@@ -690,6 +745,21 @@ mod tests {
         assert!(t.trim_end_matches(FOOTER).ends_with('…'));
         let short = card_text("hi");
         assert_eq!(short, format!("hi{FOOTER}"));
+    }
+
+    #[test]
+    fn commands_payload_default_and_chat_scope() {
+        let p = commands_payload(&[("stats", "Portfolio")], None);
+        assert_eq!(
+            p,
+            serde_json::json!({"commands":[{"command":"stats","description":"Portfolio"}]})
+        );
+        let p = commands_payload(&[("stats", "Portfolio")], Some("42"));
+        assert_eq!(
+            p["scope"],
+            serde_json::json!({"type":"chat","chat_id":"42"})
+        );
+        assert_eq!(p["commands"][0]["command"], "stats");
     }
 
     #[test]

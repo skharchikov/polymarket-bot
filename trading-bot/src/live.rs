@@ -100,6 +100,34 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
         &cfg.telegram_chat_id,
         BotKind::Trading,
     ));
+    if let Err(e) = notifier
+        .set_commands(
+            &[
+                ("start", "Main menu"),
+                ("stats", "Portfolio statistics"),
+                ("open", "Open positions"),
+                ("brier", "Model calibration (Brier)"),
+                ("health", "Bot health"),
+                ("help", "Help"),
+            ],
+            &[],
+        )
+        .await
+    {
+        tracing::warn!(err = format!("{e:#}"), "set_commands failed (non-fatal)");
+    }
+    if let Err(e) = notifier
+        .set_descriptions(
+            "Polymarket signals from an ML model, with live results.",
+            "Polymarket ML signals & results",
+        )
+        .await
+    {
+        tracing::warn!(
+            err = format!("{e:#}"),
+            "set_descriptions failed (non-fatal)"
+        );
+    }
     let Some(pool) = polymarket_common::storage::connect::connect_or_alert(
         &cfg.database_url,
         &notifier,
