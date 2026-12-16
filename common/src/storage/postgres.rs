@@ -598,7 +598,7 @@ impl PgPortfolio {
         .await?;
 
         if rows.is_empty() {
-            return Ok("🎯 *Model Accuracy*\n\nNo resolved predictions yet.".to_string());
+            return Ok("🎯 <b>Model Accuracy</b>\n\nNo resolved predictions yet.".to_string());
         }
 
         let n = rows.len();
@@ -645,18 +645,18 @@ impl PgPortfolio {
             let icon = if *source == "xgboost" { "🤖" } else { "🧠" };
             let se = if ss > 0.0 { "✅" } else { "❌" };
             source_lines.push_str(&format!(
-                "\n{icon} _{source}_: `{sb:.4}` ({sn}) {se} `{ss:+.1}%`"
+                "\n{icon} <i>{source}</i>: <code>{sb:.4}</code> ({sn}) {se} <code>{ss:+.1}%</code>"
             ));
         }
 
         Ok(format!(
-            "🎯 *Model Accuracy*\n\n\
+            "🎯 <b>Model Accuracy</b>\n\n\
              📊 Predictions: {n}\n\
-             🤖 Model Brier: `{model_brier:.4}` (lower = better)\n\
-             📈 Market Brier: `{market_brier:.4}`\n\
-             {skill_emoji} Skill vs market: `{skill:+.1}%`\n\
+             🤖 Model Brier: <code>{model_brier:.4}</code> (lower = better)\n\
+             📈 Market Brier: <code>{market_brier:.4}</code>\n\
+             {skill_emoji} Skill vs market: <code>{skill:+.1}%</code>\n\
              {source_lines}\n\n\
-             _Brier score: 0 = perfect, 0.25 = random_",
+             <i>Brier score: 0 = perfect, 0.25 = random</i>",
         ))
     }
 
@@ -1526,13 +1526,13 @@ impl PgPortfolio {
         };
 
         let mut msg = format!(
-            "\u{1f4ca} *Daily Portfolio Report*\n\n\
-             \u{1f4b0} Bankroll: `\u{20ac}{bankroll:.2}`\n\
-             \u{1f4c8} Starting: `\u{20ac}{starting:.2}`\n\
-             \u{1f4b5} Total PnL: `\u{20ac}{total_pnl:+.2}`\n\
-             \u{1f4c9} Total fees: `\u{20ac}{total_fees:.2}`\n\
-             \u{1f3af} ROI: `{roi:+.1}%`\n\n\
-             \u{1f4cb} *Stats:*\n\
+            "\u{1f4ca} <b>Daily Portfolio Report</b>\n\n\
+             \u{1f4b0} Bankroll: <code>\u{20ac}{bankroll:.2}</code>\n\
+             \u{1f4c8} Starting: <code>\u{20ac}{starting:.2}</code>\n\
+             \u{1f4b5} Total PnL: <code>\u{20ac}{total_pnl:+.2}</code>\n\
+             \u{1f4c9} Total fees: <code>\u{20ac}{total_fees:.2}</code>\n\
+             \u{1f3af} ROI: <code>{roi:+.1}%</code>\n\n\
+             \u{1f4cb} <b>Stats:</b>\n\
              Total bets: {total}\n\
              Resolved: {resolved_count} (\u{2705} {wins}W / \u{274c} {losses}L)\n\
              Win rate: {win_rate:.0}%\n\
@@ -1555,9 +1555,9 @@ impl PgPortfolio {
                 0.0
             };
             msg.push_str(&format!(
-                "\n\u{1f3af} *Model accuracy ({n_preds} predictions):*\n\
-                 Brier score: `{brier:.4}` (market: `{market_brier:.4}`)\n\
-                 Skill vs market: `{skill:+.1}%`\n",
+                "\n\u{1f3af} <b>Model accuracy ({n_preds} predictions):</b>\n\
+                 Brier score: <code>{brier:.4}</code> (market: <code>{market_brier:.4}</code>)\n\
+                 Skill vs market: <code>{skill:+.1}%</code>\n",
             ));
         }
 

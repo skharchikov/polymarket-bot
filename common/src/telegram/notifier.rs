@@ -57,6 +57,9 @@ pub struct BroadcastResponse {
     pub failed: Vec<String>,
 }
 
+/// Disclaimer appended to the last chunk of every message (HTML).
+const FOOTER: &str = "\n\n<i>This is not financial advice. Do your own research.</i>";
+
 /// Telegram sendMessage request body.
 #[derive(serde::Serialize)]
 struct SendMessagePayload<'a> {
@@ -139,13 +142,11 @@ impl TelegramNotifier {
         message: &str,
     ) -> std::result::Result<(), SendError> {
         let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
-        let disclaimer = "_This is not financial advice. Do your own research._";
-        let footer = format!("\n\n{disclaimer}");
-        let chunks = split_message(message, 4096 - footer.len());
+        let chunks = split_message(message, 4096 - FOOTER.len());
 
         for (i, chunk) in chunks.iter().enumerate() {
             let text = if i == chunks.len() - 1 {
-                format!("{chunk}{footer}")
+                format!("{chunk}{FOOTER}")
             } else {
                 chunk.to_string()
             };
@@ -155,7 +156,7 @@ impl TelegramNotifier {
                 .json(&SendMessagePayload {
                     chat_id,
                     text: &text,
-                    parse_mode: "Markdown",
+                    parse_mode: "HTML",
                     disable_web_page_preview: true,
                 })
                 .send()
@@ -176,28 +177,12 @@ impl TelegramNotifier {
     }
 
     pub async fn send_to(&self, chat_id: &str, message: &str) -> Result<()> {
-        self.send_to_with_mode(chat_id, message, "Markdown").await
-    }
-
-    async fn send_to_with_mode(
-        &self,
-        chat_id: &str,
-        message: &str,
-        parse_mode: &str,
-    ) -> Result<()> {
         let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
-
-        let disclaimer = if parse_mode == "HTML" {
-            "<i>This is not financial advice. Do your own research.</i>"
-        } else {
-            "_This is not financial advice. Do your own research._"
-        };
-        let footer = format!("\n\n{disclaimer}");
-        let chunks = split_message(message, 4096 - footer.len());
+        let chunks = split_message(message, 4096 - FOOTER.len());
 
         for (i, chunk) in chunks.iter().enumerate() {
             let text = if i == chunks.len() - 1 {
-                format!("{chunk}{footer}")
+                format!("{chunk}{FOOTER}")
             } else {
                 chunk.to_string()
             };
@@ -208,7 +193,7 @@ impl TelegramNotifier {
                 .json(&SendMessagePayload {
                     chat_id,
                     text: &text,
-                    parse_mode,
+                    parse_mode: "HTML",
                     disable_web_page_preview: true,
                 })
                 .send()
@@ -329,6 +314,11 @@ impl TelegramNotifier {
 
 /// Split `text` into chunks of at most `max_chars` characters, breaking at
 /// newline boundaries where possible. Each chunk is guaranteed ≤ `max_chars`.
+///
+/// Invariant: splitting happens only on `\n`, so every formatter must close
+/// its HTML tags within a single line (no tag may span a newline), or a chunk
+/// boundary could leave a tag open. A single line longer than `max_chars` is
+/// hard-split and may break a tag.
 fn split_message(text: &str, max_chars: usize) -> Vec<String> {
     if text.chars().count() <= max_chars {
         return vec![text.to_string()];
@@ -434,6 +424,17 @@ mod tests {
         let chunks = split_message(&msg, 200);
         assert!(chunks.iter().all(|c| c.chars().count() <= 200));
         assert_eq!(chunks.join("\n"), msg);
+    }
+
+    #[test]
+    fn test_split_never_splits_inside_a_tag() {
+        let msg = "<b>bold</b> line\n".repeat(300);
+        assert!(msg.chars().count() > 4000);
+        let chunks = split_message(&msg, 4000);
+        assert!(chunks.len() > 1);
+        for c in &chunks {
+            assert_eq!(c.matches("<b>").count(), c.matches("</b>").count(), "{c}");
+        }
     }
 
     #[test]
