@@ -153,6 +153,54 @@ pub struct Bet {
     pub copy_ref: Option<CopyRef>,
 }
 
+impl Bet {
+    pub fn ledger(&self) -> Ledger {
+        Ledger::of_strategy(&self.strategy)
+    }
+}
+
+/// Which books a bet is accounted in. ML bets move both their strategy's
+/// bankroll/counters and the global ones; copy-trade bets (`copy:*`
+/// strategies) are fully separate from the ML bot and only move their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ledger {
+    Ml,
+    Copy,
+}
+
+impl Ledger {
+    pub fn of_strategy(strategy: &str) -> Self {
+        if strategy.starts_with("copy:") {
+            Self::Copy
+        } else {
+            Self::Ml
+        }
+    }
+
+    /// Whether the global `bankroll` / `signals_sent_today` keys move.
+    pub fn touches_global(self) -> bool {
+        self == Self::Ml
+    }
+
+    /// Portfolio keys debited by a bet's cost + fee.
+    pub fn debit_keys(self, strategy: &str) -> Vec<String> {
+        self.keys("bankroll", strategy)
+    }
+
+    /// Portfolio keys incremented by one per placed bet.
+    pub fn signal_keys(self, strategy: &str) -> Vec<String> {
+        self.keys("signals_sent_today", strategy)
+    }
+
+    fn keys(self, global: &str, strategy: &str) -> Vec<String> {
+        let mut k = vec![format!("{global}:{strategy}")];
+        if self.touches_global() {
+            k.push(global.to_string());
+        }
+        k
+    }
+}
+
 fn default_strategy() -> String {
     "balanced".into()
 }
@@ -524,5 +572,46 @@ impl PortfolioState {
         }
 
         s
+    }
+}
+
+#[cfg(test)]
+mod ledger_tests {
+    use super::*;
+
+    #[test]
+    fn copy_prefix_is_copy_ledger() {
+        assert_eq!(Ledger::of_strategy("copy:alice"), Ledger::Copy);
+        assert_eq!(Ledger::of_strategy("balanced"), Ledger::Ml);
+        assert_eq!(Ledger::of_strategy("copycat"), Ledger::Ml);
+    }
+
+    #[test]
+    fn only_ml_touches_global_counters() {
+        assert!(Ledger::Ml.touches_global());
+        assert!(!Ledger::Copy.touches_global());
+    }
+
+    #[test]
+    fn placement_keys_per_ledger() {
+        assert_eq!(
+            Ledger::Ml.debit_keys("balanced"),
+            vec!["bankroll:balanced".to_string(), "bankroll".to_string()]
+        );
+        assert_eq!(
+            Ledger::Ml.signal_keys("balanced"),
+            vec![
+                "signals_sent_today:balanced".to_string(),
+                "signals_sent_today".to_string()
+            ]
+        );
+        assert_eq!(
+            Ledger::Copy.debit_keys("copy:alice"),
+            vec!["bankroll:copy:alice".to_string()]
+        );
+        assert_eq!(
+            Ledger::Copy.signal_keys("copy:alice"),
+            vec!["signals_sent_today:copy:alice".to_string()]
+        );
     }
 }

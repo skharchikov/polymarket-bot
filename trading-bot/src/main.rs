@@ -11,6 +11,7 @@ mod config;
 mod cycles;
 mod live;
 // model is local so that sidecar and xgb modules are accessible via crate::model
+mod execution;
 mod model;
 mod rules;
 mod scanner;
