@@ -1,6 +1,6 @@
 //! Copy-bot routes: typed form of the `v1:` callback data.
 
-use polymarket_common::telegram::callback;
+use polymarket_common::telegram::{callback, cards};
 
 use crate::scanner::leaderboard_cache::Period;
 
@@ -46,6 +46,8 @@ pub enum Route {
     Bet {
         id: i32,
         expanded: bool,
+        /// Opened from a pushed alert card: no back row.
+        alert: bool,
     },
     Traders,
     Leaderboard(Period),
@@ -81,14 +83,11 @@ impl Route {
             Route::Home => callback::encode(&["home"]),
             Route::Stats => callback::encode(&["st"]),
             Route::Copies { page } => callback::encode(&["cp", &page.to_string()]),
-            Route::Bet { id, expanded } => {
-                let id = id.to_string();
-                if *expanded {
-                    callback::encode(&["bet", &id, "why"])
-                } else {
-                    callback::encode(&["bet", &id])
-                }
-            }
+            Route::Bet {
+                id,
+                expanded,
+                alert,
+            } => cards::bet_route_data(*id, *expanded, *alert),
             Route::Traders => callback::encode(&["trs"]),
             Route::Leaderboard(p) => callback::encode(&["lb", p.code()]),
             Route::Trader { wallet, from } => callback::encode(&["tr", wallet, from.code()]),
@@ -121,10 +120,22 @@ impl Route {
             ["bet", id] => Some(Route::Bet {
                 id: id.parse().ok()?,
                 expanded: false,
+                alert: false,
             }),
             ["bet", id, "why"] => Some(Route::Bet {
                 id: id.parse().ok()?,
                 expanded: true,
+                alert: false,
+            }),
+            ["bet", id, "a"] => Some(Route::Bet {
+                id: id.parse().ok()?,
+                expanded: false,
+                alert: true,
+            }),
+            ["bet", id, "a", "why"] => Some(Route::Bet {
+                id: id.parse().ok()?,
+                expanded: true,
+                alert: true,
             }),
             ["trs"] => Some(Route::Traders),
             ["lb", p] => Some(Route::Leaderboard(Period::from_code(p)?)),
@@ -179,10 +190,22 @@ mod tests {
             Route::Bet {
                 id: 42,
                 expanded: false,
+                alert: false,
             },
             Route::Bet {
                 id: 42,
                 expanded: true,
+                alert: false,
+            },
+            Route::Bet {
+                id: 42,
+                expanded: false,
+                alert: true,
+            },
+            Route::Bet {
+                id: 42,
+                expanded: true,
+                alert: true,
             },
             Route::Traders,
             Route::Admin,
@@ -247,6 +270,24 @@ mod tests {
 
     #[test]
     fn exact_encodings() {
+        assert_eq!(
+            Route::Bet {
+                id: 7,
+                expanded: true,
+                alert: true
+            }
+            .to_data(),
+            "v1:bet:7:a:why"
+        );
+        assert_eq!(
+            Route::Bet {
+                id: 7,
+                expanded: false,
+                alert: true
+            }
+            .to_data(),
+            "v1:bet:7:a"
+        );
         assert_eq!(Route::Stats.to_data(), "v1:st");
         assert_eq!(Route::Traders.to_data(), "v1:trs");
         assert_eq!(Route::Copies { page: 2 }.to_data(), "v1:cp:2");
@@ -270,7 +311,8 @@ mod tests {
         assert_eq!(
             Route::Bet {
                 id: 7,
-                expanded: true
+                expanded: true,
+                alert: false,
             }
             .to_data(),
             "v1:bet:7:why"

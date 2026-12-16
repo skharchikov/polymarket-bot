@@ -485,6 +485,17 @@ impl PgPortfolio {
         self.open_bets_summary_filtered(true).await
     }
 
+    /// Current YES price for one market (same 5 s-timeout Gamma lookup the
+    /// open-bets summary uses). `None` when the lookup fails.
+    pub async fn current_yes_price(&self, market_id: &str) -> Option<f64> {
+        use crate::data::models::fetch_yes_prices;
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .ok()?;
+        fetch_yes_prices(&http, &[market_id]).await.pop().flatten()
+    }
+
     async fn open_bets_summary_filtered(&self, copy_only: bool) -> Result<String> {
         use crate::data::models::fetch_yes_prices;
         use crate::format::{self, OpenBetView};

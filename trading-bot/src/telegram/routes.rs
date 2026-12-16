@@ -1,13 +1,13 @@
 //! Trading-bot routes: typed form of the `v1:` callback data.
 
-use polymarket_common::telegram::callback;
+use polymarket_common::telegram::{callback, cards};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     Home,
     Portfolio,
     Open { page: usize },
-    Bet { id: i32, expanded: bool },
+    Bet { id: i32, expanded: bool, alert: bool },
     Model,
     Health,
     Admin,
@@ -22,14 +22,11 @@ impl Route {
             Route::Home => callback::encode(&["home"]),
             Route::Portfolio => callback::encode(&["pf"]),
             Route::Open { page } => callback::encode(&["open", &page.to_string()]),
-            Route::Bet { id, expanded } => {
-                let id = id.to_string();
-                if *expanded {
-                    callback::encode(&["bet", &id, "why"])
-                } else {
-                    callback::encode(&["bet", &id])
-                }
-            }
+            Route::Bet {
+                id,
+                expanded,
+                alert,
+            } => cards::bet_route_data(*id, *expanded, *alert),
             Route::Model => callback::encode(&["model"]),
             Route::Health => callback::encode(&["health"]),
             Route::Admin => callback::encode(&["admin"]),
@@ -56,10 +53,22 @@ impl Route {
             ["bet", id] => Some(Route::Bet {
                 id: id.parse().ok()?,
                 expanded: false,
+                alert: false,
             }),
             ["bet", id, "why"] => Some(Route::Bet {
                 id: id.parse().ok()?,
                 expanded: true,
+                alert: false,
+            }),
+            ["bet", id, "a"] => Some(Route::Bet {
+                id: id.parse().ok()?,
+                expanded: false,
+                alert: true,
+            }),
+            ["bet", id, "a", "why"] => Some(Route::Bet {
+                id: id.parse().ok()?,
+                expanded: true,
+                alert: true,
             }),
             ["model"] => Some(Route::Model),
             ["health"] => Some(Route::Health),
@@ -101,10 +110,22 @@ mod tests {
             Route::Bet {
                 id: 42,
                 expanded: false,
+                alert: false,
             },
             Route::Bet {
                 id: 42,
                 expanded: true,
+                alert: false,
+            },
+            Route::Bet {
+                id: 42,
+                expanded: false,
+                alert: true,
+            },
+            Route::Bet {
+                id: 42,
+                expanded: true,
+                alert: true,
             },
             Route::Model,
             Route::Health,
@@ -137,7 +158,26 @@ mod tests {
         assert_eq!(
             Route::Bet {
                 id: 7,
-                expanded: true
+                expanded: true,
+                alert: true
+            }
+            .to_data(),
+            "v1:bet:7:a:why"
+        );
+        assert_eq!(
+            Route::Bet {
+                id: 7,
+                expanded: false,
+                alert: true
+            }
+            .to_data(),
+            "v1:bet:7:a"
+        );
+        assert_eq!(
+            Route::Bet {
+                id: 7,
+                expanded: true,
+                alert: false,
             }
             .to_data(),
             "v1:bet:7:why"
@@ -145,7 +185,8 @@ mod tests {
         assert_eq!(
             Route::Bet {
                 id: 7,
-                expanded: false
+                expanded: false,
+                alert: false,
             }
             .to_data(),
             "v1:bet:7"

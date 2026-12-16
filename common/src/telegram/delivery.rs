@@ -11,8 +11,6 @@ use super::screen::{Screen, Viewer};
 use crate::storage::portfolio::Bet;
 use crate::storage::postgres::{PgPortfolio, ResolvedBet};
 
-const BET_ROUTE: &str = "v1:bet";
-
 /// Pair every recipient with its recorded card message id, if any.
 /// Output follows `recipients` order.
 pub fn plan_close(recipients: &[String], cards: &[(String, i64)]) -> Vec<(String, Option<i64>)> {
@@ -23,6 +21,17 @@ pub fn plan_close(recipients: &[String], cards: &[(String, i64)]) -> Vec<(String
             (r.clone(), card)
         })
         .collect()
+}
+
+/// The stamped (resolved) card keeps only the link button: a closed card
+/// has nothing left to expand.
+fn stamped_card(bet: &Bet) -> Screen {
+    let mut screen = bet_card(bet, false, true);
+    for row in &mut screen.keyboard.rows {
+        row.retain(|b| matches!(b, Button::Url { .. }));
+    }
+    screen.keyboard.rows.retain(|r| !r.is_empty());
+    screen
 }
 
 /// 40 ms between API calls keeps mass sends at or under 25 msg/s.
@@ -58,7 +67,7 @@ pub async fn broadcast_bet_alert(
     let subs = portfolio.telegram_subscribers(&bot).await?;
     let resp = notifier
         .broadcast_card(&subs, |viewer| {
-            let mut screen = bet_card(&bet, false, BET_ROUTE);
+            let mut screen = bet_card(&bet, false, true);
             if let Some(buttons) = extra(&bet, viewer) {
                 screen.keyboard = std::mem::take(&mut screen.keyboard).row(buttons);
             }
@@ -124,7 +133,7 @@ pub async fn deliver_close(
         );
         None
     });
-    let stamped = bet.as_ref().map(|b| bet_card(b, false, BET_ROUTE));
+    let stamped = bet.as_ref().map(stamped_card);
     let result = Screen {
         text: close_text(r, exit_price, extra),
         keyboard: Keyboard::new(),
@@ -183,6 +192,43 @@ mod tests {
                 ("3".to_string(), Some(30)),
             ]
         );
+    }
+
+    #[test]
+    fn stamped_card_keeps_only_url_button() {
+        let bet = Bet {
+            id: 5,
+            market_id: "m".into(),
+            question: "q".into(),
+            side: crate::storage::portfolio::BetSide::Yes,
+            entry_price: 0.4,
+            slipped_price: 0.41,
+            shares: 10.0,
+            cost: 4.1,
+            fee_paid: 0.0,
+            estimated_prob: 0.5,
+            confidence: 0.5,
+            edge: 0.1,
+            kelly_size: 0.05,
+            reasoning: String::new(),
+            end_date: None,
+            context: None,
+            strategy: "balanced".into(),
+            source: "xgboost".into(),
+            url: "https://polymarket.com/e/x".into(),
+            event_slug: None,
+            placed_at: chrono::Utc::now(),
+            resolved: true,
+            won: Some(true),
+            pnl: Some(1.0),
+            resolved_at: None,
+            copy_ref: None,
+        };
+        let s = stamped_card(&bet);
+        let buttons: Vec<&Button> = s.keyboard.rows.iter().flatten().collect();
+        assert_eq!(buttons.len(), 1);
+        assert!(matches!(buttons[0], Button::Url { .. }));
+        assert!(s.text.contains("WON"));
     }
 
     #[test]

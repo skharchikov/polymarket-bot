@@ -46,9 +46,23 @@ fn closes_line(end_date: &str) -> Option<String> {
     Some(format!("closes {}", dt.format("%Y-%m-%d %H:%M UTC")))
 }
 
-/// Render a bet as a card. `route_prefix` is e.g. `v1:bet`; the toggle
-/// buttons use `{route_prefix}:<id>:why` and `{route_prefix}:<id>`.
-pub fn bet_card(bet: &Bet, expanded: bool, route_prefix: &str) -> Screen {
+/// Callback data of a bet card route: `v1:bet:<id>[:a][:why]`. `alert` marks
+/// a pushed alert card, which has no list to go back to.
+pub fn bet_route_data(id: i32, expanded: bool, alert: bool) -> String {
+    let id = id.to_string();
+    let mut parts = vec!["bet", id.as_str()];
+    if alert {
+        parts.push("a");
+    }
+    if expanded {
+        parts.push("why");
+    }
+    super::callback::encode(&parts)
+}
+
+/// Render a bet as a card. The Why?/Less toggle keeps the card's `alert`
+/// context (see `bet_route_data`).
+pub fn bet_card(bet: &Bet, expanded: bool, alert: bool) -> Screen {
     let side = match bet.side {
         BetSide::Yes => "🟢 YES",
         BetSide::No => "🔴 NO",
@@ -133,11 +147,14 @@ pub fn bet_card(bet: &Bet, expanded: bool, route_prefix: &str) -> Screen {
         buttons.push(Button::url("🔗 Polymarket", bet.url.clone()));
     }
     if expanded {
-        buttons.push(Button::cb("▲ Less", format!("{route_prefix}:{}", bet.id)));
+        buttons.push(Button::cb(
+            "▲ Less",
+            bet_route_data(bet.id, false, alert),
+        ));
     } else {
         buttons.push(Button::cb(
             "🧠 Why?",
-            format!("{route_prefix}:{}:why", bet.id),
+            bet_route_data(bet.id, true, alert),
         ));
     }
 
@@ -145,6 +162,21 @@ pub fn bet_card(bet: &Bet, expanded: bool, route_prefix: &str) -> Screen {
         text: lines.join("\n"),
         keyboard: Keyboard::new().row(buttons),
     }
+}
+
+/// Add the live `Now … · PnL …` line right after the Stake line of an
+/// unresolved bet card. `yes_price` is the market's current YES price.
+pub fn add_live_line(screen: &mut Screen, bet: &Bet, yes_price: f64) {
+    if bet.resolved {
+        return;
+    }
+    let cur = bet.side.price_from_yes(yes_price);
+    let pnl = bet.shares * cur - bet.cost;
+    let line = format!("Now {:.1}¢ · PnL {}", cur * 100.0, money(pnl));
+    let mut lines: Vec<&str> = screen.text.split('\n').collect();
+    let at = 3.min(lines.len());
+    lines.insert(at, &line);
+    screen.text = lines.join("\n");
 }
 
 /// Body of the resolution / early-exit message.
@@ -322,23 +354,52 @@ mod tests {
         b.pnl = Some(-1.5);
         b.reasoning = "a | b\nEarly exit: stop loss".into();
         assert_eq!(stamp(&b).unwrap(), "↩️ EXITED −€1.50");
-        let t = bet_card(&b, true, "v1:bet").text;
+        let t = bet_card(&b, true, false).text;
         assert!(t.contains("• a\n• b\n• Early exit: stop loss"), "{t}");
+    }
+
+    #[test]
+    fn live_line_for_open_bets_only() {
+        let mut b = bet();
+        let mut s = bet_card(&b, false, false);
+        add_live_line(&mut s, &b, 0.50);
+        let lines: Vec<&str> = s.text.lines().collect();
+        assert_eq!(lines[3], "Now 50.0¢ · PnL +€0.90");
+        assert!(lines[2].starts_with("Stake"));
+        let mut no = bet();
+        no.side = BetSide::No;
+        let mut s = bet_card(&no, false, false);
+        add_live_line(&mut s, &no, 0.80);
+        assert!(s.text.contains("Now 20.0¢ · PnL −€2.10"), "{}", s.text);
+        b.resolved = true;
+        let mut s = bet_card(&b, false, false);
+        let before = s.text.clone();
+        add_live_line(&mut s, &b, 0.5);
+        assert_eq!(s.text, before);
+    }
+
+    #[test]
+    fn alert_card_toggle_keeps_alert_marker() {
+        let b = bet();
+        let c = bet_card(&b, false, true);
+        assert!(cb_data(&c).contains(&("🧠 Why?".into(), "v1:bet:5:a:why".into())));
+        let e = bet_card(&b, true, true);
+        assert!(cb_data(&e).contains(&("▲ Less".into(), "v1:bet:5:a".into())));
     }
 
     #[test]
     fn card_escapes_question() {
         let mut b = bet();
         b.question = "A<B".into();
-        assert!(bet_card(&b, false, "v1:bet").text.contains("A&lt;B"));
+        assert!(bet_card(&b, false, false).text.contains("A&lt;B"));
     }
 
     #[test]
     fn card_keyboard_toggle_and_url() {
         let b = bet();
-        let c = bet_card(&b, false, "v1:bet");
+        let c = bet_card(&b, false, false);
         assert!(cb_data(&c).contains(&("🧠 Why?".into(), "v1:bet:5:why".into())));
-        let e = bet_card(&b, true, "v1:bet");
+        let e = bet_card(&b, true, false);
         assert!(cb_data(&e).contains(&("▲ Less".into(), "v1:bet:5".into())));
         assert!(
             c.keyboard
@@ -350,7 +411,7 @@ mod tests {
         let mut nb = bet();
         nb.url = String::new();
         assert!(
-            !bet_card(&nb, false, "v1:bet")
+            !bet_card(&nb, false, false)
                 .keyboard
                 .rows
                 .iter()
@@ -366,7 +427,7 @@ mod tests {
         b.won = Some(true);
         b.pnl = Some(12.4);
         assert!(
-            bet_card(&b, false, "v1:bet")
+            bet_card(&b, false, false)
                 .text
                 .contains("✅ WON +€12.40")
         );
@@ -374,7 +435,7 @@ mod tests {
 
     #[test]
     fn compact_card_content() {
-        let t = bet_card(&bet(), false, "v1:bet").text;
+        let t = bet_card(&bet(), false, false).text;
         assert!(t.contains("🟢 YES <b>Will it rain?</b>"));
         assert!(t.contains("Model 55% vs market 40¢ · edge +15.0%"));
         assert!(t.contains("Stake €4.10 · 10.0 sh @ 41.0¢"));
@@ -392,7 +453,7 @@ mod tests {
             size_usd: 10.0,
         });
         assert!(
-            bet_card(&b, false, "v1:bet")
+            bet_card(&b, false, false)
                 .text
                 .contains("👤 al&lt;ice&gt;")
         );
@@ -419,7 +480,7 @@ mod tests {
                 "x".repeat(200),
             ],
         });
-        let t = bet_card(&b, true, "v1:bet").text;
+        let t = bet_card(&b, true, false).text;
         assert!(t.contains("• first &lt;x&gt; line"));
         assert!(t.contains("• second"));
         assert!(t.contains("h1 &amp; co"));
@@ -466,7 +527,7 @@ mod tests {
         b.resolved = true;
         b.won = Some(true);
         b.pnl = Some(1.0);
-        let c = bet_card(&b, false, "v1:bet");
+        let c = bet_card(&b, false, false);
         assert!(
             c.keyboard
                 .rows
@@ -475,7 +536,7 @@ mod tests {
                 .any(|x| matches!(x, Button::Url { .. }))
         );
         assert!(cb_data(&c).contains(&("🧠 Why?".into(), "v1:bet:5:why".into())));
-        let e = bet_card(&b, true, "v1:bet");
+        let e = bet_card(&b, true, false);
         assert!(cb_data(&e).contains(&("▲ Less".into(), "v1:bet:5".into())));
     }
 }

@@ -103,6 +103,7 @@ pub fn open_page_keyboard(bets: &[Bet], total: usize, page: usize) -> Keyboard {
             Route::Bet {
                 id: b.id,
                 expanded: false,
+                alert: false,
             }
             .to_data(),
         )]);
@@ -120,13 +121,19 @@ pub fn open_page_keyboard(bets: &[Bet], total: usize, page: usize) -> Keyboard {
     kb.row(vec![home_button()])
 }
 
-/// Bet detail screen: the shared card plus a back button to the list.
-pub fn bet_screen(bet: &Bet, expanded: bool) -> Screen {
-    let mut s = cards::bet_card(bet, expanded, "v1:bet");
-    s.keyboard = s.keyboard.row(vec![Button::cb(
-        "◀ Open bets",
-        Route::Open { page: 0 }.to_data(),
-    )]);
+/// Bet detail screen: the shared card, the live price line when known, and
+/// (outside alert context) a back button to the list.
+pub fn bet_screen(bet: &Bet, expanded: bool, alert: bool, yes_price: Option<f64>) -> Screen {
+    let mut s = cards::bet_card(bet, expanded, alert);
+    if let Some(p) = yes_price {
+        cards::add_live_line(&mut s, bet, p);
+    }
+    if !alert {
+        s.keyboard = s.keyboard.row(vec![Button::cb(
+            "◀ Open bets",
+            Route::Open { page: 0 }.to_data(),
+        )]);
+    }
     s
 }
 
@@ -249,8 +256,19 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
                 keyboard: open_page_keyboard(&slice, total, page),
             })
         }
-        Route::Bet { id, expanded } => match ctx.portfolio.bet_by_id(*id).await? {
-            Some(bet) => Ok(bet_screen(&bet, *expanded)),
+        Route::Bet {
+            id,
+            expanded,
+            alert,
+        } => match ctx.portfolio.bet_by_id(*id).await? {
+            Some(bet) => {
+                let price = if bet.resolved {
+                    None
+                } else {
+                    ctx.portfolio.current_yes_price(&bet.market_id).await
+                };
+                Ok(bet_screen(&bet, *expanded, *alert, price))
+            }
             None => Err(BetMissing.into()),
         },
         // Pause{confirm:true} and Resume are applied by `handle_tap` before rendering.
@@ -313,6 +331,60 @@ mod tests {
             chat_id: "1".into(),
             is_owner,
         }
+    }
+
+
+    fn sample_bet() -> Bet {
+        Bet {
+            id: 5,
+            market_id: "m".into(),
+            question: "q".into(),
+            side: BetSide::Yes,
+            entry_price: 0.4,
+            slipped_price: 0.41,
+            shares: 10.0,
+            cost: 4.1,
+            fee_paid: 0.0,
+            estimated_prob: 0.5,
+            confidence: 0.5,
+            edge: 0.1,
+            kelly_size: 0.05,
+            reasoning: String::new(),
+            end_date: None,
+            context: None,
+            strategy: "balanced".into(),
+            source: "xgboost".into(),
+            url: "https://polymarket.com/e/x".into(),
+            event_slug: None,
+            placed_at: chrono::Utc::now(),
+            resolved: false,
+            won: None,
+            pnl: None,
+            resolved_at: None,
+            copy_ref: None,
+        }
+    }
+
+    #[test]
+    fn bet_screen_back_row_only_outside_alerts() {
+        let b = sample_bet();
+        let list = bet_screen(&b, true, false, None);
+        assert!(datas(&list.keyboard).contains(&"v1:open:0".to_string()));
+        assert!(datas(&list.keyboard).contains(&"v1:bet:5".to_string()));
+        let alert = bet_screen(&b, true, true, None);
+        assert!(!datas(&alert.keyboard).contains(&"v1:open:0".to_string()));
+        assert!(datas(&alert.keyboard).contains(&"v1:bet:5:a".to_string()));
+    }
+
+    #[test]
+    fn bet_screen_shows_live_line_when_price_known() {
+        let b = sample_bet();
+        assert!(
+            bet_screen(&b, false, false, Some(0.5))
+                .text
+                .contains("Now 50.0¢ · PnL +€0.90")
+        );
+        assert!(!bet_screen(&b, false, false, None).text.contains("Now "));
     }
 
     #[test]
