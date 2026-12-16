@@ -27,6 +27,10 @@ impl std::error::Error for SendError {}
 /// code (None for a transport/network error). 400 (chat not found) and 403
 /// (bot blocked / user deactivated) mean the chat is permanently unreachable.
 pub fn classify_telegram_error(error_code: Option<i64>, body: &str) -> SendError {
+    // A parse error is our own formatting bug, not a dead chat: never prune for it.
+    if error_code == Some(400) && body.to_lowercase().contains("can't parse entities") {
+        return SendError::Transient(body.to_string());
+    }
     match error_code {
         Some(400) | Some(403) => SendError::Permanent(body.to_string()),
         _ => SendError::Transient(body.to_string()),
@@ -90,6 +94,19 @@ pub(crate) fn card_text(text: &str) -> String {
         return format!("{text}{FOOTER}");
     }
     let mut t: String = text.chars().take(budget - 1).collect();
+    // Don't leave a dangling tag or entity at the cut.
+    let mut cut = t.len();
+    if let Some(i) = t.rfind('<')
+        && !t[i..].contains('>')
+    {
+        cut = cut.min(i);
+    }
+    if let Some(i) = t.rfind('&')
+        && !t[i..].contains(';')
+    {
+        cut = cut.min(i);
+    }
+    t.truncate(cut);
     t.push('…');
     format!("{t}{FOOTER}")
 }
@@ -594,11 +611,32 @@ mod tests {
         let chunks = split_message(msg, 5);
         assert_eq!(chunks, vec!["abcde"]);
     }
-}
 
-#[cfg(test)]
-mod card_tests {
-    use super::*;
+    #[test]
+    fn test_classify_parse_error_is_transient() {
+        let body = r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities: Unsupported start tag \"x\" at byte offset 3"}"#;
+        assert!(matches!(
+            classify_telegram_error(Some(400), body),
+            SendError::Transient(_)
+        ));
+    }
+
+    #[test]
+    fn card_text_cut_inside_tag_leaves_no_unclosed_tag() {
+        let budget = TELEGRAM_MAX_CHARS - FOOTER.chars().count();
+        let text = format!(
+            "{}{}",
+            "x".repeat(budget - 1 - 5),
+            r#"<a href="https://x">link</a>"#.repeat(5)
+        );
+        let t = card_text(&text);
+        let body = t.strip_suffix(FOOTER).unwrap();
+        assert!(body.ends_with('…'));
+        assert!(!body.contains('<'), "{body}");
+        let amp = format!("{}&amp;&amp;&amp;", "x".repeat(budget - 1 - 2));
+        let t = card_text(&amp);
+        assert!(!t.strip_suffix(FOOTER).unwrap().contains('&'));
+    }
 
     #[test]
     fn not_modified_detected() {
