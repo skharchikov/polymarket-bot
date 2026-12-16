@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::Utc;
 use reqwest::Client;
 use rig::client::{CompletionClient, ProviderClient};
 use rig::completion::Chat;
@@ -16,7 +16,6 @@ use crate::config::AppConfig;
 use crate::data::models::{GammaMarket, PriceTick};
 use crate::model::features::{MarketFeatures, OrderBookStats};
 use crate::model::sidecar::SidecarClient;
-use crate::pricing::kelly::fractional_kelly;
 use crate::rules::{GateInput, MarketReject, SkipSet, check_market, gate};
 use crate::storage::portfolio::{BetContext, BetSide};
 use crate::storage::postgres::RejectedSignal;
@@ -545,18 +544,6 @@ impl LiveScanner {
             .into_iter()
             .next()
             .with_context(|| format!("market {market_id} not found"))
-    }
-
-    fn expires_within_window(&self, end_date: Option<&str>) -> bool {
-        let Some(date_str) = end_date else {
-            return false;
-        };
-        let Ok(end) = date_str.parse::<DateTime<Utc>>() else {
-            return false;
-        };
-        let now = Utc::now();
-        let deadline = now + ChronoDuration::days(self.cfg.max_days_to_expiry);
-        end > now && end <= deadline
     }
 
     fn get_yes_price(gm: &GammaMarket) -> Option<f64> {
@@ -1565,15 +1552,12 @@ impl LiveScanner {
     /// Get YES token IDs for all eligible markets (for websocket subscription).
     pub async fn eligible_token_ids(&self) -> Result<Vec<(String, String)>> {
         let markets = self.fetch_active_markets().await?;
+        let filter = self.cfg.market_filter();
+        let none = SkipSet::default();
+        let now = Utc::now();
         let pairs: Vec<(String, String)> = markets
             .into_iter()
-            .filter(|m| m.is_binary())
-            .filter(|m| m.volume_num >= self.cfg.min_volume)
-            .filter(|m| self.expires_within_window(m.end_date.as_deref()))
-            .filter(|m| {
-                let price = Self::get_yes_price(m).unwrap_or(0.0);
-                price > self.cfg.min_price && price < self.cfg.max_price
-            })
+            .filter(|m| check_market(m, &filter, &none, now).is_ok())
             .filter_map(|m| {
                 let token = m.yes_token_id()?;
                 Some((token, m.market_id.clone()))
@@ -1584,13 +1568,24 @@ impl LiveScanner {
 
     /// Quickly assess a single market triggered by a websocket price move.
     /// Uses ML model (sidecar or local XGBoost fallback).
-    pub async fn assess_alert(&self, market_id: &str, ws_price: f64) -> Result<Option<Signal>> {
+    pub async fn assess_alert(
+        &self,
+        market_id: &str,
+        ws_price: f64,
+        skip: &SkipSet,
+    ) -> Result<Option<Signal>> {
         if !self.has_model() {
             return Ok(None);
         }
 
         // Fetch fresh market data (query endpoint includes events for event_slug)
         let market = self.fetch_market_with_events(market_id).await?;
+
+        // Same market rules as the scan (ADR 009 sports block, skip lists, ...).
+        if let Err(r) = check_market(&market, &self.cfg.market_filter(), skip, Utc::now()) {
+            tracing::debug!(market_id, reason = ?r, "WS alert — market filtered");
+            return Ok(None);
+        }
 
         let current_price = Self::get_yes_price(&market).unwrap_or(ws_price);
         let token_id = match market.yes_token_id() {
@@ -1629,13 +1624,20 @@ impl LiveScanner {
                 None => return Ok(None),
             };
 
-        let kelly_size = fractional_kelly(bet_prob, bet_price, 1.0);
-        let effective_edge = edge * ml_conf;
-
-        // WS-triggered: stricter thresholds
-        if effective_edge < 0.05 || kelly_size <= 0.01 || ml_conf < 0.40 {
-            return Ok(None);
-        }
+        let gate_input = GateInput {
+            side,
+            edge,
+            bet_price,
+            bet_prob,
+            confidence: ml_conf,
+        };
+        let kelly_size = match gate(&gate_input, &self.cfg.ws_gate()) {
+            Ok(g) => g.kelly_size,
+            Err(r) => {
+                tracing::debug!(market_id, reason = %r.reason, "WS alert — gate rejected");
+                return Ok(None);
+            }
+        };
 
         let reasoning = format!(
             "ML (WS trigger): {:.1}% (market {:.1}%)",

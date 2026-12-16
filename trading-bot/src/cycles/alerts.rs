@@ -108,7 +108,19 @@ pub async fn alert_loop(
             "WS alert → assessing market"
         );
 
-        match scanner.assess_alert(&market_id, alert.price).await {
+        // Fail closed: without the skip set we can't rule out held events.
+        let skip = match super::ws_skip_set(&portfolio).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(
+                    err = format!("{e:#}"),
+                    "WS skip set unavailable, skipping alert"
+                );
+                continue;
+            }
+        };
+
+        match scanner.assess_alert(&market_id, alert.price, &skip).await {
             Ok(Some(signal)) => {
                 metrics::record_ws_alert(true);
                 tracing::info!(
@@ -117,21 +129,6 @@ pub async fn alert_loop(
                     edge = format_args!("+{:.1}%", signal.edge * 100.0),
                     "WS-triggered signal found"
                 );
-
-                // Skip if another market in the same event already has an open bet
-                if let Some(ref slug) = signal.event_slug {
-                    let open_slugs = portfolio
-                        .open_ml_bet_event_slugs()
-                        .await
-                        .unwrap_or_default();
-                    if open_slugs.iter().any(|s| s == slug) {
-                        tracing::info!(
-                            event_slug = slug,
-                            "Skipping WS signal — already have bet on this event"
-                        );
-                        continue;
-                    }
-                }
 
                 // LLM portfolio correlation check
                 let corr_candidates = vec![(

@@ -13,6 +13,23 @@ use crate::storage::postgres::PgPortfolio;
 
 /// Skip set for the scheduled scan: open, recently rejected (6h) and resolved
 /// markets, plus events with an open ML bet (copy bets don't block ML).
+/// Skip set for WebSocket alerts: resolved markets and events with an open ML
+/// bet. Deliberately excludes recent rejections — a price move is new information.
+pub(super) async fn ws_skip_set(portfolio: &PgPortfolio) -> anyhow::Result<SkipSet> {
+    Ok(SkipSet {
+        market_ids: portfolio
+            .resolved_bet_market_ids()
+            .await?
+            .into_iter()
+            .collect(),
+        event_slugs: portfolio
+            .open_ml_bet_event_slugs()
+            .await?
+            .into_iter()
+            .collect(),
+    })
+}
+
 pub(super) async fn scan_skip_set(portfolio: &PgPortfolio) -> anyhow::Result<SkipSet> {
     let mut market_ids: std::collections::HashSet<String> =
         portfolio.open_bet_market_ids().await?.into_iter().collect();

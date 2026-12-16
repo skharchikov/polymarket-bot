@@ -412,4 +412,19 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn ws_gate_rejects_yes_by_default() {
+        use crate::rules::{GateInput, gate};
+        use crate::storage::portfolio::BetSide;
+        // Clears every WS threshold except the YES block.
+        let i = GateInput {
+            side: BetSide::Yes,
+            edge: 0.20,
+            bet_price: 0.50,
+            bet_prob: 0.70,
+            confidence: 0.60,
+        };
+        let r = gate(&i, &AppConfig::test_default().ws_gate());
+        assert_eq!(r.unwrap_err().reason, "xgboost_yes_blocked");
+    }
 }
