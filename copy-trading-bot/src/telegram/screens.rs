@@ -275,6 +275,11 @@ fn bets_for_wallet(open: Vec<Bet>, wallet: &str) -> Vec<Bet> {
         .collect()
 }
 
+/// First line of the trader card; `html::b` escapes, so pass the raw name.
+fn trader_header(name: &str) -> String {
+    format!("👤 {}", html::b(name))
+}
+
 async fn trader_screen(
     ctx: &ScreenCtx<'_>,
     viewer: &Viewer,
@@ -301,7 +306,7 @@ async fn trader_screen(
         .and_then(|t| t.username.clone())
         .or_else(|| stats.as_ref().and_then(|s| s.username.clone()))
         .unwrap_or_else(|| short_wallet(wallet).to_string());
-    let mut lines = vec![format!("👤 {}", html::b(&html::escape(&name)))];
+    let mut lines = vec![trader_header(&name)];
     if let Some(s) = &stats {
         let rank = s.rank.map_or("—".to_string(), |r| format!("#{r}"));
         lines.push(format!(
@@ -576,6 +581,11 @@ mod tests {
         assert!(d.contains(&format!("v1:fo:{W}:g")));
         assert!(!d.iter().any(|x| x.starts_with("v1:uf:")));
         assert!(d.contains(&"v1:home".to_string()));
+    }
+
+    #[test]
+    fn trader_header_escapes_once() {
+        assert_eq!(trader_header("A&B"), "👤 <b>A&amp;B</b>");
     }
 
     #[test]

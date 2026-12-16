@@ -13,7 +13,7 @@ fn one_line(s: &str) -> String {
 }
 
 /// `+€12.40` / `−€8.00` (U+2212 for negatives), sign always shown.
-fn money(v: f64) -> String {
+pub fn money(v: f64) -> String {
     let abs = format!("{:.2}", v.abs());
     let sign = if v < 0.0 && abs != "0.00" { '−' } else { '+' };
     format!("{sign}€{abs}")
@@ -25,7 +25,8 @@ pub fn stamp(bet: &Bet) -> Option<String> {
         return None;
     }
     let pnl = money(bet.pnl.unwrap_or(0.0));
-    if bet.reasoning.starts_with("Early exit") {
+    // `early_exit` appends `\nEarly exit: …` to the existing reasoning.
+    if bet.reasoning.lines().any(|l| l.starts_with("Early exit")) {
         Some(format!("↩️ EXITED {pnl}"))
     } else if bet.won == Some(true) {
         Some(format!("✅ WON {pnl}"))
@@ -90,10 +91,17 @@ pub fn bet_card(bet: &Bet, expanded: bool, route_prefix: &str) -> Screen {
             bet.kelly_size * 100.0,
             bet.fee_paid
         ));
-        let bullets: Vec<String> = bet
+        // The appended `Early exit: …` line is its own bullet; other line
+        // breaks inside the reasoning are collapsed.
+        let (exit_lines, rest): (Vec<&str>, Vec<&str>) = bet
             .reasoning
+            .lines()
+            .partition(|l| l.starts_with("Early exit"));
+        let bullets: Vec<String> = rest
+            .join("\n")
             .split(" | ")
             .map(|p| one_line(p).trim().to_string())
+            .chain(exit_lines.iter().map(|l| l.trim().to_string()))
             .filter(|p| !p.is_empty())
             .map(|p| format!("• {}", html::escape(&p)))
             .collect();
@@ -304,6 +312,18 @@ mod tests {
         b.reasoning = "Early exit: stop loss".into();
         b.pnl = Some(3.0);
         assert_eq!(stamp(&b).unwrap(), "↩️ EXITED +€3.00");
+    }
+
+    #[test]
+    fn appended_early_exit_line_stamps_exited_and_gets_own_bullet() {
+        let mut b = bet();
+        b.resolved = true;
+        b.won = Some(false);
+        b.pnl = Some(-1.5);
+        b.reasoning = "a | b\nEarly exit: stop loss".into();
+        assert_eq!(stamp(&b).unwrap(), "↩️ EXITED −€1.50");
+        let t = bet_card(&b, true, "v1:bet").text;
+        assert!(t.contains("• a\n• b\n• Early exit: stop loss"), "{t}");
     }
 
     #[test]
