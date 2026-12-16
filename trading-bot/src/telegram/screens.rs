@@ -15,6 +15,7 @@ use crate::config::AppConfig;
 use crate::live::ScanStats;
 use crate::scanner::live::LiveScanner;
 use crate::storage::postgres::PgPortfolio;
+use crate::strategy::StrategyProfile;
 
 pub const PAGE_SIZE: usize = 8;
 
@@ -22,8 +23,9 @@ pub const PAGE_SIZE: usize = 8;
 pub struct ScreenCtx<'a> {
     pub portfolio: &'a PgPortfolio,
     pub scanner: &'a LiveScanner,
-    #[allow(dead_code)]
     pub cfg: &'a AppConfig,
+    /// Bot kind used to scope the subscriber list (`notifier.bot_kind()`).
+    pub bot: &'a str,
     pub stats: &'a ScanStats,
     pub start: Instant,
 }
@@ -128,6 +130,67 @@ pub fn bet_screen(bet: &Bet, expanded: bool) -> Screen {
     s
 }
 
+/// Admin keyboard: one pause/resume button per `(strategy, paused)`, then
+/// the subscribers row and Home.
+pub fn admin_keyboard(strategies: &[(&str, bool)], subscribers: usize) -> Keyboard {
+    let mut kb = Keyboard::new();
+    for (name, paused) in strategies {
+        let btn = if *paused {
+            Button::cb(
+                "▶ Resume",
+                Route::Resume {
+                    strategy: name.to_string(),
+                }
+                .to_data(),
+            )
+        } else {
+            Button::cb(
+                "⏸ Pause",
+                Route::Pause {
+                    strategy: name.to_string(),
+                    confirm: false,
+                }
+                .to_data(),
+            )
+        };
+        kb = kb.row(vec![btn]);
+    }
+    kb.row(vec![Button::cb(
+        format!("👥 Subscribers ({subscribers})"),
+        Route::Subscribers.to_data(),
+    )])
+    .row(vec![home_button()])
+}
+
+/// Two-button confirm screen keyboard.
+pub fn confirm_keyboard(confirm_data: &str, cancel_data: &str) -> Keyboard {
+    Keyboard::new().row(vec![
+        Button::cb("✅ Confirm", confirm_data),
+        Button::cb("✖ Cancel", cancel_data),
+    ])
+}
+
+async fn admin_screen(ctx: &ScreenCtx<'_>) -> Result<Screen> {
+    let profiles = StrategyProfile::from_config(ctx.cfg);
+    let mut rows: Vec<(String, String, bool)> = Vec::new();
+    for p in &profiles {
+        let paused = ctx.portfolio.is_strategy_paused(&p.name).await?;
+        rows.push((p.label().to_string(), p.name.clone(), paused));
+    }
+    let subs = ctx.portfolio.list_subscribers(ctx.bot).await?;
+    let active = subs.iter().filter(|r| r.active).count();
+    let mut lines = vec![html::b("🛠 Admin"), String::new()];
+    for (label, name, paused) in &rows {
+        let state = if *paused { "⏸ paused" } else { "▶ running" };
+        lines.push(format!("{label} {} · {state}", html::escape(name)));
+    }
+    let pairs: Vec<(&str, bool)> = rows.iter().map(|(_, n, p)| (n.as_str(), *p)).collect();
+    Ok(Screen {
+        text: lines.join("\n"),
+        keyboard: admin_keyboard(&pairs, active),
+    })
+}
+
 /// The health text (shared by `/health` and the Health screen).
 pub async fn health_text(ctx: &ScreenCtx<'_>) -> String {
     use std::sync::atomic::Ordering;
@@ -190,15 +253,34 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
             Some(bet) => Ok(bet_screen(&bet, *expanded)),
             None => Err(BetMissing.into()),
         },
-        // Task 9 replaces these.
-        Route::Admin => Ok(Screen {
-            text: html::b("🛠 Admin"),
-            keyboard: back_home(),
+        // Pause{confirm:true} and Resume are applied by `handle_tap` before rendering.
+        Route::Admin | Route::Resume { .. } | Route::Pause { confirm: true, .. } => {
+            admin_screen(ctx).await
+        }
+        Route::Pause {
+            strategy,
+            confirm: false,
+        } => Ok(Screen {
+            text: format!(
+                "Pause {}? New bets stop; open bets still exit and resolve.",
+                html::escape(strategy)
+            ),
+            keyboard: confirm_keyboard(
+                &Route::Pause {
+                    strategy: strategy.clone(),
+                    confirm: true,
+                }
+                .to_data(),
+                &Route::Admin.to_data(),
+            ),
         }),
-        Route::Pause { .. } | Route::Resume { .. } | Route::Subscribers => Ok(Screen {
-            text: html::b("🛠 Admin"),
-            keyboard: back_home(),
-        }),
+        Route::Subscribers => {
+            let rows = ctx.portfolio.list_subscribers(ctx.bot).await?;
+            Ok(Screen {
+                text: polymarket_common::format::format_subscribers(&rows),
+                keyboard: Keyboard::new().row(vec![Button::cb("◀ Admin", Route::Admin.to_data())]),
+            })
+        }
     }
 }
 
@@ -251,6 +333,23 @@ mod tests {
         let kb = open_page_keyboard(&[], 17, 2);
         assert!(texts(&kb).contains(&"◀".to_string()));
         assert!(!texts(&kb).contains(&"▶".to_string()));
+    }
+
+    #[test]
+    fn admin_keyboard_pause_and_resume() {
+        let kb = admin_keyboard(&[("aggressive", false), ("balanced", true)], 3);
+        let d = datas(&kb);
+        assert!(d.contains(&"v1:pause:aggressive".to_string()));
+        assert!(d.contains(&"v1:resume:balanced".to_string()));
+        assert!(d.contains(&"v1:subs".to_string()));
+        assert!(d.contains(&"v1:home".to_string()));
+        assert!(texts(&kb).contains(&"👥 Subscribers (3)".to_string()));
+    }
+
+    #[test]
+    fn confirm_keyboard_has_exactly_two() {
+        let kb = confirm_keyboard("v1:pause:x:c", "v1:admin");
+        assert_eq!(datas(&kb), vec!["v1:pause:x:c", "v1:admin"]);
     }
 
     #[test]

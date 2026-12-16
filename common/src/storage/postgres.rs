@@ -710,6 +710,17 @@ impl PgPortfolio {
         self.get_text(key).await
     }
 
+    /// Whether new entries are paused for a strategy (kv `paused:<strategy>` == "1").
+    pub async fn is_strategy_paused(&self, strategy: &str) -> Result<bool> {
+        Ok(self.get_text(&format!("paused:{strategy}")).await? == "1")
+    }
+
+    /// Pause or resume new entries for a strategy.
+    pub async fn set_strategy_paused(&self, strategy: &str, paused: bool) -> Result<()> {
+        self.upsert_text(&format!("paused:{strategy}"), if paused { "1" } else { "" })
+            .await
+    }
+
     /// Insert-or-update a text metadata value in the `portfolio` kv table.
     pub async fn upsert_text_pub(&self, key: &str, val: &str) -> Result<()> {
         self.upsert_text(key, val).await

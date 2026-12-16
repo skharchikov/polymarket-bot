@@ -83,6 +83,10 @@ pub async fn bet_scan_cycle(
                     continue;
                 }
                 for strat in strategies {
+                    if portfolio.is_strategy_paused(&strat.name).await? {
+                        tracing::info!(strategy = %strat.name, "Strategy paused, skipping bet scan");
+                        continue;
+                    }
                     let sent = portfolio.strategy_signals_today(&strat.name).await?;
                     let remaining = strat.max_signals_per_day.saturating_sub(sent);
                     if remaining == 0 {

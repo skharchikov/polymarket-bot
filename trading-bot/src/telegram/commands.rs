@@ -6,6 +6,7 @@ use polymarket_common::telegram::screen::Viewer;
 use super::notifier::TelegramNotifier;
 use super::routes::Route;
 use super::screens::{BetMissing, ScreenCtx, render};
+use crate::strategy::StrategyProfile;
 
 /// Map a typed command to the screen it opens; `None` for unknown commands.
 pub fn command_route(cmd: &str) -> Option<Route> {
@@ -22,6 +23,15 @@ pub fn command_route(cmd: &str) -> Option<Route> {
 /// Plain-text reply for a command that has no screen.
 pub fn unknown_reply(cmd: &str) -> String {
     format!("❓ Unknown command: /{}\nTry /help", html::escape(cmd))
+}
+
+/// Owner gate for a tapped route: `Err(toast)` when a non-owner taps an owner-only route.
+pub fn gate(route: &Route, is_owner: bool) -> Result<(), &'static str> {
+    if route.is_owner_only() && !is_owner {
+        Err("🔒 Owner only")
+    } else {
+        Ok(())
+    }
 }
 
 const OUTDATED: &str = "This button is outdated — /start";
@@ -46,15 +56,38 @@ pub async fn handle_tap(
         return toast(notifier, callback_id, Some(OUTDATED)).await;
     };
     let is_owner = notifier.is_owner_tap(chat_id, from_id);
-    if route.is_owner_only() && !is_owner {
-        return toast(notifier, callback_id, Some("🔒 Owner only")).await;
+    if let Err(msg) = gate(&route, is_owner) {
+        return toast(notifier, callback_id, Some(msg)).await;
     }
-    // Task 9 replaces these placeholders with real screens.
-    if matches!(
-        route,
-        Route::Pause { .. } | Route::Resume { .. } | Route::Subscribers
-    ) {
-        return toast(notifier, callback_id, Some("Coming soon")).await;
+    // Owner-only state changes happen here, then the Admin screen is rendered.
+    let mut done_toast: Option<String> = None;
+    let mut route = route;
+    match &route {
+        Route::Pause {
+            strategy,
+            confirm: true,
+        }
+        | Route::Resume { strategy } => {
+            let paused = matches!(route, Route::Pause { .. });
+            if !StrategyProfile::from_config(ctx.cfg)
+                .iter()
+                .any(|p| &p.name == strategy)
+            {
+                return toast(notifier, callback_id, Some(OUTDATED)).await;
+            }
+            if let Err(e) = ctx.portfolio.set_strategy_paused(strategy, paused).await {
+                tracing::warn!(err = format!("{e:#}"), "Failed to set strategy pause");
+                return toast(notifier, callback_id, Some("⚠️ Something went wrong")).await;
+            }
+            tracing::info!(strategy = %strategy, paused, "Strategy pause changed");
+            done_toast = Some(if paused {
+                format!("⏸ {strategy} paused")
+            } else {
+                format!("▶ {strategy} resumed")
+            });
+            route = Route::Admin;
+        }
+        _ => {}
     }
     let viewer = Viewer {
         chat_id: chat_id.to_string(),
@@ -66,7 +99,7 @@ pub async fn handle_tap(
                 tracing::warn!(err = format!("{e:#}"), "Failed to edit card on tap");
                 return toast(notifier, callback_id, Some("⚠️ Something went wrong")).await;
             }
-            toast(notifier, callback_id, None).await;
+            toast(notifier, callback_id, done_toast.as_deref()).await;
         }
         Err(e) if e.is::<BetMissing>() => {
             toast(notifier, callback_id, Some("This bet no longer exists")).await;
@@ -91,6 +124,15 @@ mod tests {
         assert_eq!(command_route("brier"), Some(Route::Model));
         assert_eq!(command_route("health"), Some(Route::Health));
         assert_eq!(command_route("nope"), None);
+    }
+
+    #[test]
+    fn gate_refuses_non_owner_on_owner_routes() {
+        let forged = Route::parse("v1:pause:aggressive:c").unwrap();
+        assert_eq!(gate(&forged, false), Err("🔒 Owner only"));
+        assert_eq!(gate(&forged, true), Ok(()));
+        assert_eq!(gate(&Route::Admin, false), Err("🔒 Owner only"));
+        assert_eq!(gate(&Route::Home, false), Ok(()));
     }
 
     #[test]

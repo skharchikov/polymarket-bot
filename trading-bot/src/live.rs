@@ -413,6 +413,7 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
                                 portfolio: &portfolio,
                                 scanner: &scanner,
                                 cfg: &cfg,
+                                bot: notifier.bot_kind(),
                                 stats: &stats,
                                 start: cmd_start,
                             };
@@ -470,6 +471,7 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
                                 portfolio: &portfolio,
                                 scanner: &scanner,
                                 cfg: &cfg,
+                                bot: notifier.bot_kind(),
                                 stats: &stats,
                                 start: cmd_start,
                             };
