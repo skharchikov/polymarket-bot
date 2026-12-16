@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 
-use crate::scanner::live::Signal;
+use crate::scanner::signal::Signal;
 use crate::state::AppState;
 use crate::strategy::StrategyProfile;
 use polymarket_common::format;
@@ -256,7 +256,7 @@ impl<'a> BetExecutor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scanner::live::Signal;
+    use crate::scanner::signal::Signal;
     use crate::strategy::StrategyProfile;
     use polymarket_common::signal::SignalSource;
     use polymarket_common::storage::portfolio::{BetContext, BetSide};

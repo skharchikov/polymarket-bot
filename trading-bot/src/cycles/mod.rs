@@ -7,7 +7,8 @@ pub use bet_scan::bet_scan_cycle;
 pub use housekeeping::housekeeping_cycle;
 
 use crate::rules::SkipSet;
-use crate::scanner::live::{CorrelationDecision, LiveScanner};
+use crate::scanner::correlation::CorrelationDecision;
+use crate::scanner::live::LiveScanner;
 use polymarket_common::storage::portfolio::BetSide;
 use polymarket_common::storage::postgres::PgPortfolio;
 
