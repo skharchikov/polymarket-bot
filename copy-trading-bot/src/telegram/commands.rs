@@ -3,10 +3,7 @@
 use super::routes::Route;
 use super::screens::{BetMissing, ScreenCtx, render};
 use crate::cycles::copy_trade::COPY_TRADER_STARTING_BANKROLL;
-use crate::scanner::copy_trader::{
-    fetch_leaderboard, fetch_trader_stats, fetch_trader_username, format_multi_leaderboard,
-    refresh_followed_trader_stats,
-};
+use crate::scanner::copy_trader::{fetch_trader_stats, fetch_trader_username};
 use crate::scanner::leaderboard_cache::Period;
 use crate::state::AppState;
 use polymarket_common::telegram::html;
@@ -87,10 +84,22 @@ pub async fn handle_tap(
     // Owner-only state changes happen here, then the trader card is rendered.
     let mut done_toast: Option<String> = None;
     match &route {
-        Route::Follow { wallet, .. } => match follow_trader(state, wallet).await {
-            Ok(msg) => done_toast = Some(strip_tags(&msg)),
+        Route::Follow { wallet, .. } => match state.portfolio.get_trader_by_wallet(wallet).await {
+            Ok(Some(t)) if t.active => {
+                let name = t
+                    .username
+                    .unwrap_or_else(|| short_wallet(wallet).to_string());
+                done_toast = Some(strip_tags(&format!("Already following {name}")));
+            }
+            Ok(_) => match follow_trader(state, wallet).await {
+                Ok(msg) => done_toast = Some(strip_tags(&msg)),
+                Err(e) => {
+                    tracing::warn!(err = format!("{e:#}"), "Follow from tap failed");
+                    return toast(notifier, callback_id, Some(FAILED)).await;
+                }
+            },
             Err(e) => {
-                tracing::warn!(err = format!("{e:#}"), "Follow from tap failed");
+                tracing::warn!(err = format!("{e:#}"), "Follow lookup failed");
                 return toast(notifier, callback_id, Some(FAILED)).await;
             }
         },
@@ -98,10 +107,17 @@ pub async fn handle_tap(
             wallet,
             confirm: true,
             ..
-        } => match unfollow_trader(state, wallet).await {
-            Ok(msg) => done_toast = Some(strip_tags(&msg)),
+        } => match state.portfolio.get_trader_by_wallet(wallet).await {
+            Ok(Some(t)) if t.active => match unfollow_trader(state, wallet).await {
+                Ok(msg) => done_toast = Some(strip_tags(&msg)),
+                Err(e) => {
+                    tracing::warn!(err = format!("{e:#}"), "Unfollow from tap failed");
+                    return toast(notifier, callback_id, Some(FAILED)).await;
+                }
+            },
+            Ok(_) => done_toast = Some("Not following this trader".to_string()),
             Err(e) => {
-                tracing::warn!(err = format!("{e:#}"), "Unfollow from tap failed");
+                tracing::warn!(err = format!("{e:#}"), "Unfollow lookup failed");
                 return toast(notifier, callback_id, Some(FAILED)).await;
             }
         },
@@ -116,99 +132,27 @@ pub async fn handle_tap(
         Ok(screen) => {
             if let Err(e) = notifier.edit_card(chat_id, message_id, &screen).await {
                 tracing::warn!(err = format!("{e:#}"), "Failed to edit card on tap");
-                return toast(notifier, callback_id, Some(FAILED)).await;
+                let t = done_toast.as_deref().unwrap_or(FAILED);
+                return toast(notifier, callback_id, Some(t)).await;
             }
             toast(notifier, callback_id, done_toast.as_deref()).await;
         }
-        Err(e) if e.is::<BetMissing>() => {
+        Err(e) if done_toast.is_none() && e.is::<BetMissing>() => {
             toast(notifier, callback_id, Some("This bet no longer exists")).await;
         }
         Err(e) => {
             tracing::warn!(err = format!("{e:#}"), "Failed to render screen");
-            toast(notifier, callback_id, Some(FAILED)).await;
+            let t = done_toast.as_deref().unwrap_or(FAILED);
+            toast(notifier, callback_id, Some(t)).await;
         }
     }
 }
 
 /// Dispatch a single Telegram command and return the reply string.
-pub async fn handle_command(
-    cmd: &str,
-    chat_id: &str,
-    full_text: &str,
-    first_name: Option<&str>,
-    state: &AppState,
-) -> String {
+pub async fn handle_command(cmd: &str, chat_id: &str, full_text: &str, state: &AppState) -> String {
     let portfolio = state.portfolio.as_ref();
     let notifier = state.notifier.as_ref();
-    let http = &state.http;
     match cmd {
-        "start" => {
-            let name = first_name.unwrap_or("there");
-            format!(
-                "👋 Hi {}! I'm the Polymarket Copy Trading Bot.\n\n\
-                 Commands:\n\
-                 /stats — copy trading results\n\
-                 /copy — open copy-trade positions\n\
-                 /traders — followed traders\n\
-                 /leaderboard — top traders\n\
-                 /follow — follow a trader (owner)\n\
-                 /unfollow — unfollow a trader (owner)\n\
-                 /subscribers — list subscribers (owner)\n\
-                 /help — show commands",
-                html::escape(name)
-            )
-        }
-        "stats" => match portfolio.stats_summary_copy().await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(err = format!("{e:#}"), "Failed to build copy stats");
-                "⚠️ Failed to load stats".to_string()
-            }
-        },
-        "copy" => match portfolio.open_copy_summary().await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(err = format!("{e:#}"), "Failed to build copy positions");
-                "⚠️ Failed to load copy positions".to_string()
-            }
-        },
-        "traders" => {
-            // Pull fresh leaderboard stats (rank / Poly PnL) before rendering.
-            refresh_followed_trader_stats(http, portfolio).await;
-            match portfolio.traders_summary().await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(err = format!("{e:#}"), "Failed to build traders summary");
-                    "⚠️ Failed to load traders".to_string()
-                }
-            }
-        }
-        "leaderboard" => {
-            let (day_res, month_res, all_res) = tokio::join!(
-                fetch_leaderboard(http, "DAY"),
-                fetch_leaderboard(http, "MONTH"),
-                fetch_leaderboard(http, "ALL"),
-            );
-            match (day_res, month_res, all_res) {
-                (Ok(day), Ok(month), Ok(all)) => format_multi_leaderboard(&[
-                    ("Today", day.as_slice()),
-                    ("This Month", month.as_slice()),
-                    ("All Time", all.as_slice()),
-                ]),
-                (day_res, month_res, all_res) => {
-                    if let Err(e) = day_res.as_ref() {
-                        tracing::warn!(err = format!("{e:#}"), "Failed to fetch DAY leaderboard");
-                    }
-                    if let Err(e) = month_res.as_ref() {
-                        tracing::warn!(err = format!("{e:#}"), "Failed to fetch MONTH leaderboard");
-                    }
-                    if let Err(e) = all_res.as_ref() {
-                        tracing::warn!(err = format!("{e:#}"), "Failed to fetch ALL leaderboard");
-                    }
-                    "⚠️ Could not fetch leaderboard — try again shortly.".to_string()
-                }
-            }
-        }
         "subscribers" => {
             if !notifier.is_owner(chat_id) {
                 "🔒 Only the bot owner can view subscribers.".to_string()
@@ -254,16 +198,6 @@ pub async fn handle_command(
                 }
             }
         }
-        "help" => "📖 <b>Commands</b>\n\n\
-                 /stats — copy trading results\n\
-                 /copy — open copy-trade positions\n\
-                 /traders — followed traders\n\
-                 /leaderboard — top Polymarket traders\n\
-                 /follow — follow a trader (owner)\n\
-                 /unfollow — unfollow a trader (owner)\n\
-                 /subscribers — list subscribers (owner)\n\
-                 /help — this message"
-            .to_string(),
         _ => format!("❓ Unknown command: /{}\nTry /help", html::escape(cmd)),
     }
 }
@@ -368,10 +302,10 @@ mod tests {
 
     #[test]
     fn gate_refuses_non_owner_on_owner_routes() {
-        let forged = Route::parse("v1:fo:0xabc:f").unwrap();
+        let forged = Route::parse("v1:fo:0x1234567890abcdef1234567890abcdef12345678:f").unwrap();
         assert_eq!(gate(&forged, false), Err("🔒 Owner only"));
         assert_eq!(gate(&forged, true), Ok(()));
-        let uf = Route::parse("v1:uf:0xabc:f:c").unwrap();
+        let uf = Route::parse("v1:uf:0x1234567890abcdef1234567890abcdef12345678:f:c").unwrap();
         assert_eq!(gate(&uf, false), Err("🔒 Owner only"));
         assert_eq!(gate(&Route::Admin, false), Err("🔒 Owner only"));
         assert_eq!(gate(&Route::Home, false), Ok(()));

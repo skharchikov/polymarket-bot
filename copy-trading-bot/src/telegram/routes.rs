@@ -70,6 +70,11 @@ pub enum Route {
     Subscribers,
 }
 
+/// `0x` followed by 40 hex digits.
+fn valid_wallet(w: &str) -> bool {
+    w.len() == 42 && w.starts_with("0x") && w[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl Route {
     pub fn to_data(&self) -> String {
         match self {
@@ -123,24 +128,24 @@ impl Route {
             }),
             ["trs"] => Some(Route::Traders),
             ["lb", p] => Some(Route::Leaderboard(Period::from_code(p)?)),
-            ["tr", w, o] if !w.is_empty() => Some(Route::Trader {
+            ["tr", w, o] if valid_wallet(w) => Some(Route::Trader {
                 wallet: w.to_string(),
                 from: Origin::from_code(o)?,
             }),
-            ["pos", w, o] if !w.is_empty() => Some(Route::Positions {
+            ["pos", w, o] if valid_wallet(w) => Some(Route::Positions {
                 wallet: w.to_string(),
                 from: Origin::from_code(o)?,
             }),
-            ["fo", w, o] if !w.is_empty() => Some(Route::Follow {
+            ["fo", w, o] if valid_wallet(w) => Some(Route::Follow {
                 wallet: w.to_string(),
                 from: Origin::from_code(o)?,
             }),
-            ["uf", w, o] if !w.is_empty() => Some(Route::Unfollow {
+            ["uf", w, o] if valid_wallet(w) => Some(Route::Unfollow {
                 wallet: w.to_string(),
                 from: Origin::from_code(o)?,
                 confirm: false,
             }),
-            ["uf", w, o, "c"] if !w.is_empty() => Some(Route::Unfollow {
+            ["uf", w, o, "c"] if valid_wallet(w) => Some(Route::Unfollow {
                 wallet: w.to_string(),
                 from: Origin::from_code(o)?,
                 confirm: true,
@@ -248,19 +253,19 @@ mod tests {
         assert_eq!(Route::Leaderboard(Period::Month).to_data(), "v1:lb:m");
         assert_eq!(
             Route::Trader {
-                wallet: "0xabc".into(),
+                wallet: WALLET.into(),
                 from: Origin::Followed
             }
             .to_data(),
-            "v1:tr:0xabc:f"
+            "v1:tr:0x1234567890abcdef1234567890abcdef12345678:f"
         );
         assert_eq!(
             Route::Follow {
-                wallet: "0xabc".into(),
+                wallet: WALLET.into(),
                 from: Origin::Digest
             }
             .to_data(),
-            "v1:fo:0xabc:g"
+            format!("v1:fo:{WALLET}:g")
         );
         assert_eq!(
             Route::Bet {
@@ -280,10 +285,12 @@ mod tests {
             "",
             "v1:cp:x",
             "v1:lb:z",
-            "v1:tr:0xabc",
-            "v1:tr:0xabc:zz",
+            "v1:tr:0x1234567890abcdef1234567890abcdef12345678",
+            "v1:tr:0x1234567890abcdef1234567890abcdef12345678:zz",
             "v1:tr::f",
-            "v1:uf:0xabc:f:x",
+            "v1:tr:0xnothex:f",
+            "v1:uf:0xzz34567890abcdef1234567890abcdef12345678:f:c",
+            "v1:uf:0x1234567890abcdef1234567890abcdef12345678:f:x",
             "v1:bet:1:zz",
         ] {
             assert_eq!(Route::parse(d), None, "{d}");

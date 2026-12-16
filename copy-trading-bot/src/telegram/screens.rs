@@ -356,16 +356,22 @@ async fn positions_screen(ctx: &ScreenCtx<'_>, wallet: &str, from: Origin) -> Re
         .username
         .unwrap_or_else(|| short_wallet(wallet).to_string());
     let bets = bets_for_wallet(ctx.state.portfolio.open_bets().await?, wallet);
+    let total = bets.len();
+    let cap = PAGE_SIZE * 2;
     let text = if bets.is_empty() {
         format!("📂 <b>{}</b>\n\nNo open copies.", html::escape(&name))
     } else {
         format!(
-            "📂 <b>{}</b>\n\n{} open — tap one for details.",
+            "📂 <b>{}</b>\n\n{}",
             html::escape(&name),
-            bets.len()
+            if total > cap {
+                format!("{total} open, showing {cap} of {total} — tap one for details.")
+            } else {
+                format!("{total} open — tap one for details.")
+            }
         )
     };
-    let shown: Vec<Bet> = bets.into_iter().take(PAGE_SIZE * 2).collect();
+    let shown: Vec<Bet> = bets.into_iter().take(cap).collect();
     Ok(Screen {
         text,
         keyboard: back_kb(bet_buttons(Keyboard::new(), &shown)),
@@ -387,8 +393,9 @@ async fn unfollow_confirm_screen(
     let open = bets_for_wallet(ctx.state.portfolio.open_bets().await?, wallet).len();
     Ok(Screen {
         text: format!(
-            "Unfollow {}? Their {open} open copies stay open.",
-            html::escape(&name)
+            "Unfollow {}? Their {open} open {} stay open.",
+            html::escape(&name),
+            if open == 1 { "copy" } else { "copies" }
         ),
         keyboard: confirm_keyboard(
             &Route::Unfollow {

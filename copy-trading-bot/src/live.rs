@@ -229,11 +229,7 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
                                 return;
                             }
                             let reply = crate::telegram::commands::handle_command(
-                                &cmd,
-                                &chat_id,
-                                &text,
-                                first_name.as_deref(),
-                                &state,
+                                &cmd, &chat_id, &text, &state,
                             )
                             .await;
 

@@ -233,69 +233,6 @@ pub async fn fetch_trader_stats(
     Ok(parse_trader_stats(entry))
 }
 
-/// Refresh leaderboard stats for all active followed traders (best-effort).
-///
-/// Fetches per-wallet stats concurrently and writes them back to
-/// `followed_traders`. Failures are logged and skipped so a partial refresh
-/// never blocks the caller.
-pub async fn refresh_followed_trader_stats(http: &Client, portfolio: &PgPortfolio) {
-    let traders = match portfolio.get_active_traders().await {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::warn!(
-                err = format!("{e:#}"),
-                "Failed to load traders for stats refresh"
-            );
-            return;
-        }
-    };
-
-    let fetches = traders.iter().map(|t| async move {
-        // All-time drives rank/pnl/volume; MONTH supplies the last-month pnl.
-        // Run both period fetches concurrently to halve per-trader latency.
-        let (all, month) = tokio::join!(
-            fetch_trader_stats(http, &t.proxy_wallet, "ALL"),
-            fetch_trader_stats(http, &t.proxy_wallet, "MONTH"),
-        );
-        (t, all, month)
-    });
-
-    for (trader, res, month_res) in join_all(fetches).await {
-        match res {
-            Ok(Some(stats)) => {
-                let pnl_month = match month_res {
-                    Ok(m) => m.map(|m| m.pnl),
-                    Err(e) => {
-                        tracing::warn!(wallet = %trader.proxy_wallet, err = format!("{e:#}"), "Failed to fetch MONTH trader stats");
-                        None
-                    }
-                };
-                if let Err(e) = portfolio
-                    .update_trader_stats(
-                        &trader.proxy_wallet,
-                        crate::storage::copy_trade::TraderStatsUpdate {
-                            rank: stats.rank,
-                            pnl: Some(stats.pnl),
-                            pnl_month,
-                            volume: Some(stats.volume),
-                            username: stats.username.as_deref(),
-                        },
-                    )
-                    .await
-                {
-                    tracing::warn!(wallet = %trader.proxy_wallet, err = format!("{e:#}"), "Failed to save trader stats");
-                }
-            }
-            Ok(None) => {
-                tracing::debug!(wallet = %trader.proxy_wallet, "No leaderboard entry for trader");
-            }
-            Err(e) => {
-                tracing::warn!(wallet = %trader.proxy_wallet, err = format!("{e:#}"), "Failed to fetch trader stats");
-            }
-        }
-    }
-}
-
 /// Fetch a trader's display name via the activity endpoint.
 /// Returns `None` if the request fails or the trader has no activity.
 pub async fn fetch_trader_username(http: &Client, wallet: &str) -> Option<String> {
@@ -373,86 +310,6 @@ pub async fn fetch_leaderboard(
         .collect();
 
     Ok(display)
-}
-
-/// Format a slice of [`LeaderboardDisplay`] entries as a single period section
-/// (no header or footer — used internally by [`format_multi_leaderboard`]).
-///
-/// When `show_wallets` is `true`, each entry also shows a `/follow <wallet>`
-/// code snippet that the bot owner can tap-to-copy in Telegram.
-fn format_leaderboard_section(entries: &[LeaderboardDisplay], show_wallets: bool) -> String {
-    let mut lines = Vec::with_capacity(entries.len());
-
-    for entry in entries {
-        let pnl_str = crate::format::format_dollars(entry.pnl);
-        let vol_str = crate::format::format_dollars(entry.volume);
-        let link = crate::format::profile_link(&entry.name, &entry.wallet);
-
-        let line = match entry.rank {
-            1 => format!("🥇 {link} — PnL: {pnl_str} | Vol: {vol_str}"),
-            2 => format!("🥈 {link} — PnL: {pnl_str} | Vol: {vol_str}"),
-            3 => format!("🥉 {link} — PnL: {pnl_str} | Vol: {vol_str}"),
-            n => format!(
-                "{} {}. {link} — PnL: {pnl_str} | Vol: {vol_str}",
-                return_rank_str(n),
-                n,
-            ),
-        };
-
-        if show_wallets {
-            lines.push(format!(
-                "{line}\n   {}",
-                html::code(&format!("/follow {}", entry.wallet))
-            ));
-        } else {
-            lines.push(line);
-        }
-    }
-
-    lines.join("\n")
-}
-
-/// Format leaderboard results for multiple time periods into a single Telegram
-/// message with one section per period.
-///
-/// `periods` is a slice of `(label, entries)` pairs, e.g.:
-/// `&[("Today", &day_entries), ("This Month", &month_entries), ("All Time", &all_entries)]`
-///
-/// # Example
-///
-/// ```ignore
-/// let msg = format_multi_leaderboard(&[
-///     ("Today", &day_entries),
-///     ("This Month", &month_entries),
-///     ("All Time", &all_entries),
-/// ]);
-/// notifier.send_to(&chat_id, &msg).await?;
-/// ```
-pub fn format_multi_leaderboard(periods: &[(&str, &[LeaderboardDisplay])]) -> String {
-    let mut parts = Vec::with_capacity(periods.len() + 2);
-    parts.push("🏆 <b>Polymarket Leaderboard</b>".to_string());
-
-    for (label, entries) in periods.iter() {
-        let section_header = format!("\n📅 {}", html::b(label));
-        if entries.is_empty() {
-            parts.push(format!("{section_header}\n<i>No data available.</i>"));
-        } else {
-            parts.push(format!(
-                "{section_header}\n{}",
-                format_leaderboard_section(entries, true)
-            ));
-        }
-    }
-
-    parts.push("\n<i>Data from Polymarket Data API</i>".to_string());
-    parts.join("\n")
-}
-
-/// Returns a blank string for numbered ranks (the rank number is embedded in
-/// the formatted line directly).
-#[inline]
-fn return_rank_str(_rank: usize) -> &'static str {
-    " "
 }
 
 /// Format the top `n` leaderboard entries as a standalone "consider following"
@@ -731,14 +588,6 @@ mod tests {
         assert!(out.contains("No leaderboard data"));
     }
 
-    #[test]
-    fn test_leaderboard_section_has_profile_link_and_follow() {
-        let entries = vec![lb(1, "Alice", 120_000.0, "0xabc12345def")];
-        let out = format_leaderboard_section(&entries, true);
-        assert!(out.contains("polymarket.com/profile/0xabc12345def"));
-        assert!(out.contains("/follow 0xabc12345def"));
-    }
-
     /// Deserialize a v2 `{"data": [...]}` activity body into events.
     fn activity(json: &str) -> Vec<ActivityEvent> {
         let env: DataEnvelope<Vec<ActivityEvent>> = serde_json::from_str(json).unwrap();
@@ -957,25 +806,6 @@ mod tests {
     }
 
     #[test]
-    fn test_multi_leaderboard_is_html_and_escaped() {
-        let entries = vec![LeaderboardDisplay {
-            rank: 1,
-            name: "a<b".into(),
-            pnl: 100.0,
-            volume: 1000.0,
-            wallet: "0x1234567890abcdef".into(),
-        }];
-        let msg = format_multi_leaderboard(&[("All Time", entries.as_slice())]);
-        assert!(msg.contains("a&lt;b"), "{msg}");
-        assert!(msg.contains("<b>Polymarket Leaderboard</b>"), "{msg}");
-        assert!(
-            msg.contains("<code>/follow 0x1234567890abcdef</code>"),
-            "{msg}"
-        );
-        assert!(!msg.contains('*'), "{msg}");
-    }
-
-    #[test]
     fn test_top_traders_digest_is_html_and_escaped() {
         let entries = vec![LeaderboardDisplay {
             rank: 1,
@@ -1001,10 +831,7 @@ mod tests {
         assert_eq!(entries[0].rank, 1);
         assert!(!entries[0].name.is_empty());
         assert!(entries[0].pnl > 0.0);
-        println!(
-            "{}",
-            format_multi_leaderboard(&[("All Time", entries.as_slice())])
-        );
+        println!("{entries:?}");
     }
 
     #[tokio::test]
