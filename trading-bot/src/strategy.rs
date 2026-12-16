@@ -1,4 +1,4 @@
-use crate::scanner::live::Signal;
+use crate::scanner::signal::Signal;
 use polymarket_common::pricing::kelly::fractional_kelly;
 use polymarket_common::signal::SignalSource;
 
