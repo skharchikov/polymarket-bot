@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::Utc;
 use reqwest::Client;
 use rig::client::{CompletionClient, ProviderClient};
 use rig::completion::Chat;
 use rig::providers::openai;
 use sqlx::PgPool;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -15,7 +16,7 @@ use crate::config::AppConfig;
 use crate::data::models::{GammaMarket, PriceTick};
 use crate::model::features::{MarketFeatures, OrderBookStats};
 use crate::model::sidecar::SidecarClient;
-use crate::pricing::kelly::fractional_kelly;
+use crate::rules::{GateInput, MarketReject, SkipSet, check_market, gate};
 use crate::storage::portfolio::{BetContext, BetSide};
 use crate::storage::postgres::RejectedSignal;
 
@@ -545,18 +546,6 @@ impl LiveScanner {
             .with_context(|| format!("market {market_id} not found"))
     }
 
-    fn expires_within_window(&self, end_date: Option<&str>) -> bool {
-        let Some(date_str) = end_date else {
-            return false;
-        };
-        let Ok(end) = date_str.parse::<DateTime<Utc>>() else {
-            return false;
-        };
-        let now = Utc::now();
-        let deadline = now + ChronoDuration::days(self.cfg.max_days_to_expiry);
-        end > now && end <= deadline
-    }
-
     fn get_yes_price(gm: &GammaMarket) -> Option<f64> {
         gm.yes_price()
     }
@@ -806,8 +795,7 @@ impl LiveScanner {
     /// wasting LLM calls on stale news.
     pub async fn scan(
         &self,
-        skip_market_ids: &[String],
-        skip_event_slugs: &[String],
+        skip: &SkipSet,
         past_bets_summary: &str,
         seen_headlines: &mut std::collections::HashSet<String>,
     ) -> Result<ScanResult> {
@@ -816,48 +804,35 @@ impl LiveScanner {
         let total = markets.len();
         tracing::info!(total, "Fetched active markets");
 
-        let m = markets;
-        let m: Vec<_> = m.into_iter().filter(|m| m.is_binary()).collect();
-        let n_binary = m.len();
-        let m: Vec<_> = m
+        let filter = self.cfg.market_filter();
+        let now = Utc::now();
+        let mut rejected: HashMap<MarketReject, usize> = HashMap::new();
+        let eligible: Vec<GammaMarket> = markets
             .into_iter()
-            .filter(|m| m.volume_num >= self.cfg.min_volume)
-            .collect();
-        let n_volume = m.len();
-        let m: Vec<_> = m
-            .into_iter()
-            .filter(|m| m.yes_token_id().is_some())
-            .filter(|m| self.expires_within_window(m.end_date.as_deref()))
-            .collect();
-        let n_expiry = m.len();
-        let m: Vec<_> = m
-            .into_iter()
-            .filter(|m| !skip_market_ids.contains(&m.market_id))
-            .collect();
-        let n_skip = m.len();
-        let m: Vec<_> = m
-            .into_iter()
-            .filter(|m| match m.event_slug() {
-                Some(slug) => !skip_event_slugs.iter().any(|s| s == slug),
-                None => true,
+            .filter(|m| match check_market(m, &filter, skip, now) {
+                Ok(()) => true,
+                Err(r) => {
+                    *rejected.entry(r).or_default() += 1;
+                    false
+                }
             })
             .collect();
-        let n_event = m.len();
-        let m: Vec<_> = if self.cfg.block_sports {
-            m.into_iter()
-                .filter(|m| !m.is_sports_or_esports())
-                .collect()
-        } else {
-            m
+
+        // Survivors after each stage, in check order (same breakdown as before).
+        let mut left = total;
+        let mut after = |rs: &[MarketReject]| {
+            left -= rs
+                .iter()
+                .map(|r| rejected.get(r).copied().unwrap_or(0))
+                .sum::<usize>();
+            left
         };
-        let n_sports = m.len();
-        let eligible: Vec<GammaMarket> = m
-            .into_iter()
-            .filter(|m| {
-                let price = Self::get_yes_price(m).unwrap_or(0.0);
-                price > self.cfg.min_price && price < self.cfg.max_price
-            })
-            .collect();
+        let n_binary = after(&[MarketReject::NotBinary]);
+        let n_volume = after(&[MarketReject::LowVolume]);
+        let n_expiry = after(&[MarketReject::NoYesToken, MarketReject::OutsideExpiryWindow]);
+        let n_skip = after(&[MarketReject::Skipped]);
+        let n_event = after(&[MarketReject::EventHeld]);
+        let n_sports = after(&[MarketReject::Sports]);
 
         tracing::info!(
             total,
@@ -893,7 +868,7 @@ impl LiveScanner {
         // If we have a model, use MODEL-FIRST funnel.
         // Otherwise fall back to NEWS-FIRST funnel (LLM).
         if self.has_model() {
-            self.scan_model_first(&eligible, skip_market_ids, seen_headlines, markets_scanned)
+            self.scan_model_first(&eligible, seen_headlines, markets_scanned)
                 .await
         } else {
             self.scan_news_first(
@@ -910,7 +885,6 @@ impl LiveScanner {
     async fn scan_model_first(
         &self,
         eligible: &[GammaMarket],
-        _skip_market_ids: &[String],
         _seen_headlines: &mut std::collections::HashSet<String>,
         markets_scanned: usize,
     ) -> Result<ScanResult> {
@@ -1220,9 +1194,6 @@ impl LiveScanner {
                     }
                 };
 
-            let kelly_size = fractional_kelly(bet_prob, bet_price, 1.0);
-            let effective_edge = edge * ml_conf;
-
             let reject = |reason: String| RejectedSignal {
                 market_id: c.market.market_id.clone(),
                 question: c.market.question.clone(),
@@ -1234,39 +1205,21 @@ impl LiveScanner {
                 combined_lr: Some(lr),
             };
 
-            // Gate thresholds
-            if effective_edge < 0.02 {
-                rejections.push(reject(format!(
-                    "edge {:.1}% < 2.0%",
-                    effective_edge * 100.0,
-                )));
-                continue;
-            }
-            if kelly_size <= self.cfg.min_kelly_size {
-                rejections.push(reject(format!(
-                    "kelly {:.3} < {:.3}",
-                    kelly_size, self.cfg.min_kelly_size
-                )));
-                continue;
-            }
-            if ml_conf < 0.25 {
-                rejections.push(reject(format!("conf {:.0}% < 25%", ml_conf * 100.0)));
-                continue;
-            }
-            // Block YES side for XGBoost (30% WR, -€745 in production)
-            if self.cfg.block_yes_side && side == BetSide::Yes {
-                rejections.push(reject("xgboost_yes_blocked".to_string()));
-                continue;
-            }
-            // Minimum bet price filter (longshots < 15c have <10% win rate)
-            if bet_price < self.cfg.min_bet_price {
-                rejections.push(reject(format!(
-                    "bet_price {:.0}c < {:.0}c",
-                    bet_price * 100.0,
-                    self.cfg.min_bet_price * 100.0
-                )));
-                continue;
-            }
+            // Shared gate: edge, kelly, confidence, YES block (ADR 009), min entry price.
+            let gate_input = GateInput {
+                side,
+                edge,
+                bet_price,
+                bet_prob,
+                confidence: ml_conf,
+            };
+            let (kelly_size, effective_edge) = match gate(&gate_input, &self.cfg.model_gate()) {
+                Ok(g) => (g.kelly_size, g.effective_edge),
+                Err(r) => {
+                    rejections.push(reject(r.reason));
+                    continue;
+                }
+            };
 
             tracing::info!(
                 market = %c.market.question,
@@ -1521,28 +1474,29 @@ impl LiveScanner {
                     }
                 };
 
-            let kelly_size = fractional_kelly(bet_prob, bet_price, 1.0);
-            let effective_edge = edge * confidence;
-
-            // LLM gate thresholds (stricter)
-            if effective_edge < 0.03 || kelly_size <= 0.005 || confidence < 0.30 {
-                rejections.push(RejectedSignal {
-                    market_id: nm.market.market_id.clone(),
-                    question: nm.market.question.clone(),
-                    reason: format!(
-                        "LLM gate: edge={:.1}% kelly={:.3} conf={:.0}%",
-                        effective_edge * 100.0,
-                        kelly_size,
-                        confidence * 100.0,
-                    ),
-                    current_price: Some(*current_price),
-                    estimated_prob: Some(prob),
-                    edge: Some(edge),
-                    confidence: Some(confidence),
-                    combined_lr: Some(combined_lr),
-                });
-                continue;
-            }
+            let gate_input = GateInput {
+                side,
+                edge,
+                bet_price,
+                bet_prob,
+                confidence,
+            };
+            let kelly_size = match gate(&gate_input, &self.cfg.news_gate()) {
+                Ok(g) => g.kelly_size,
+                Err(r) => {
+                    rejections.push(RejectedSignal {
+                        market_id: nm.market.market_id.clone(),
+                        question: nm.market.question.clone(),
+                        reason: r.reason,
+                        current_price: Some(*current_price),
+                        estimated_prob: Some(prob),
+                        edge: Some(edge),
+                        confidence: Some(confidence),
+                        combined_lr: Some(combined_lr),
+                    });
+                    continue;
+                }
+            };
 
             let news_headlines: Vec<String> = nm.news.iter().map(|n| n.title.clone()).collect();
             let signal_features =
@@ -1598,15 +1552,12 @@ impl LiveScanner {
     /// Get YES token IDs for all eligible markets (for websocket subscription).
     pub async fn eligible_token_ids(&self) -> Result<Vec<(String, String)>> {
         let markets = self.fetch_active_markets().await?;
+        let filter = self.cfg.market_filter();
+        let none = SkipSet::default();
+        let now = Utc::now();
         let pairs: Vec<(String, String)> = markets
             .into_iter()
-            .filter(|m| m.is_binary())
-            .filter(|m| m.volume_num >= self.cfg.min_volume)
-            .filter(|m| self.expires_within_window(m.end_date.as_deref()))
-            .filter(|m| {
-                let price = Self::get_yes_price(m).unwrap_or(0.0);
-                price > self.cfg.min_price && price < self.cfg.max_price
-            })
+            .filter(|m| check_market(m, &filter, &none, now).is_ok())
             .filter_map(|m| {
                 let token = m.yes_token_id()?;
                 Some((token, m.market_id.clone()))
@@ -1617,13 +1568,24 @@ impl LiveScanner {
 
     /// Quickly assess a single market triggered by a websocket price move.
     /// Uses ML model (sidecar or local XGBoost fallback).
-    pub async fn assess_alert(&self, market_id: &str, ws_price: f64) -> Result<Option<Signal>> {
+    pub async fn assess_alert(
+        &self,
+        market_id: &str,
+        ws_price: f64,
+        skip: &SkipSet,
+    ) -> Result<Option<Signal>> {
         if !self.has_model() {
             return Ok(None);
         }
 
         // Fetch fresh market data (query endpoint includes events for event_slug)
         let market = self.fetch_market_with_events(market_id).await?;
+
+        // Same market rules as the scan (ADR 009 sports block, skip lists, ...).
+        if let Err(r) = check_market(&market, &self.cfg.market_filter(), skip, Utc::now()) {
+            tracing::debug!(market_id, reason = ?r, "WS alert — market filtered");
+            return Ok(None);
+        }
 
         let current_price = Self::get_yes_price(&market).unwrap_or(ws_price);
         let token_id = match market.yes_token_id() {
@@ -1662,13 +1624,20 @@ impl LiveScanner {
                 None => return Ok(None),
             };
 
-        let kelly_size = fractional_kelly(bet_prob, bet_price, 1.0);
-        let effective_edge = edge * ml_conf;
-
-        // WS-triggered: stricter thresholds
-        if effective_edge < 0.05 || kelly_size <= 0.01 || ml_conf < 0.40 {
-            return Ok(None);
-        }
+        let gate_input = GateInput {
+            side,
+            edge,
+            bet_price,
+            bet_prob,
+            confidence: ml_conf,
+        };
+        let kelly_size = match gate(&gate_input, &self.cfg.ws_gate()) {
+            Ok(g) => g.kelly_size,
+            Err(r) => {
+                tracing::debug!(market_id, reason = %r.reason, "WS alert — gate rejected");
+                return Ok(None);
+            }
+        };
 
         let reasoning = format!(
             "ML (WS trigger): {:.1}% (market {:.1}%)",

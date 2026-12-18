@@ -21,6 +21,7 @@ mod cycles;
 mod live;
 // model is local so that sidecar and xgb modules are accessible via crate::model
 mod model;
+mod rules;
 mod scanner;
 mod strategy;
 
@@ -30,6 +31,9 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // ring's provider is deprecated since rustls 0.23.48 (no post-quantum
+    // key exchange). Kept on purpose: moving to aws-lc-rs is its own change.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("failed to install rustls CryptoProvider");
