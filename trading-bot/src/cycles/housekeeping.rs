@@ -1,22 +1,42 @@
 use anyhow::Result;
 use std::time::Duration;
 
-use crate::live::{broadcast, random_victory_gif};
-use crate::scanner::live::LiveScanner;
+use crate::state::AppState;
 use crate::strategy;
-use crate::telegram::notifier::TelegramNotifier;
 use polymarket_common::format;
 use polymarket_common::metrics;
 use polymarket_common::storage::portfolio::BetSide;
-use polymarket_common::storage::postgres::PgPortfolio;
 
-pub async fn housekeeping_cycle(
-    portfolio: &PgPortfolio,
-    notifier: &TelegramNotifier,
-    scanner: &LiveScanner,
-    stop_loss_pct: f64,
-    exit_days_before_expiry: i64,
-) -> Result<()> {
+/// Curated victory GIFs sent on winning bets.
+const VICTORY_GIFS: &[&str] = &[
+    "https://media.giphy.com/media/GBtcj090cj3bBSwgJB/giphy.gif",
+    "https://media.giphy.com/media/Ud0jIDEksXLhSwufo7/giphy.gif",
+    "https://media.giphy.com/media/l4Ep5XhbkPJrgN6JG/giphy.gif",
+    "https://media.giphy.com/media/ddHhhUBn25cuQ/giphy.gif",
+    "https://media.giphy.com/media/iJgoGwkqb1mmH1mES3/giphy.gif",
+    "https://media.giphy.com/media/GxIdtANXpn3qL1FG25/giphy.gif",
+    "https://media.giphy.com/media/fUQ4rhUZJYiQsas6WD/giphy.gif",
+    "https://media.giphy.com/media/1dMNqVx9Kb12EBjFrc/giphy.gif",
+    "https://media.giphy.com/media/RPwrO4b46mOdy/giphy.gif",
+    "https://media.giphy.com/media/yoJC2JaiEMoxIhQhY4/giphy.gif",
+    "https://media.giphy.com/media/Vu5UbNpjpqfMq2UFg0/giphy.gif",
+    "https://media.giphy.com/media/IbZbQr1BiYyOwxySzW/giphy.gif",
+];
+
+fn random_victory_gif() -> &'static str {
+    use std::time::SystemTime;
+    let seed = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as usize;
+    VICTORY_GIFS[seed % VICTORY_GIFS.len()]
+}
+
+pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
+    let portfolio = state.portfolio.as_ref();
+    let scanner = &state.scanner;
+    let stop_loss_pct = state.cfg.stop_loss_pct;
+    let exit_days_before_expiry = state.cfg.exit_days_before_expiry;
     portfolio.reset_daily_if_needed().await?;
 
     // Check if any open bets have resolved
@@ -65,14 +85,10 @@ pub async fn housekeeping_cycle(
                         losses = r.total_losses,
                         total_pnl = r.total_pnl,
                     );
-                    broadcast(notifier, portfolio, &msg).await;
+                    state.broadcaster.broadcast(&msg).await;
                     if r.won && r.cost > 0.0 && r.pnl / r.cost >= 1.5 {
                         let gif = random_victory_gif();
-                        let subs = portfolio
-                            .telegram_subscribers(notifier.bot_kind())
-                            .await
-                            .unwrap_or_default();
-                        notifier.broadcast_animation(&subs, gif).await;
+                        state.broadcaster.broadcast_animation(gif).await;
                     }
                     metrics::record_resolution(&r.strategy, r.won, r.pnl);
                     metrics::record_bankroll(&r.strategy, r.bankroll);
@@ -102,7 +118,7 @@ pub async fn housekeeping_cycle(
     if portfolio.should_send_daily_report().await? && has_bets {
         portfolio.take_snapshot().await?;
         let report = portfolio.daily_summary().await?;
-        broadcast(notifier, portfolio, &report).await;
+        state.broadcaster.broadcast(&report).await;
         portfolio.mark_daily_report_sent().await?;
         tracing::info!("Daily report sent");
     }
@@ -221,7 +237,7 @@ pub async fn housekeeping_cycle(
                             losses = r.total_losses,
                             total_pnl = r.total_pnl,
                         );
-                        broadcast(notifier, portfolio, &msg).await;
+                        state.broadcaster.broadcast(&msg).await;
                         tracing::info!(
                             market = %bet.question,
                             strategy = %r.strategy,

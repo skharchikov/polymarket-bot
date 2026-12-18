@@ -4,6 +4,7 @@ pub mod metrics;
 pub mod model;
 pub mod polymarket;
 pub mod pricing;
+pub mod runtime;
 pub mod signal;
 pub mod storage;
 pub mod telegram;

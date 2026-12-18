@@ -1,33 +1,19 @@
 //! Telegram command dispatch: maps bot command strings to reply strings.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
-use crate::config::AppConfig;
-use crate::live::ScanStats;
-use crate::scanner::live::LiveScanner;
-use crate::telegram::notifier::TelegramNotifier;
-use polymarket_common::polymarket::PolymarketClient;
-use polymarket_common::storage::postgres::PgPortfolio;
+use crate::state::AppState;
+use polymarket_common::runtime::IncomingCommand;
 
 /// Dispatch a single Telegram command and return the reply string.
-///
-/// All arguments are borrowed — no long-lived state is mutated here.
-#[allow(clippy::too_many_arguments)]
-pub async fn handle_command(
-    cmd: &str,
-    _chat_id: &str,
-    _full_text: &str,
-    first_name: Option<&str>,
-    portfolio: &PgPortfolio,
-    _notifier: &TelegramNotifier,
-    scanner: &LiveScanner,
-    pm: &PolymarketClient,
-    _cfg: &AppConfig,
-    stats: &Arc<ScanStats>,
-    start: &Instant,
-) -> String {
+pub async fn handle_command(c: &IncomingCommand, state: &AppState) -> String {
+    let cmd = c.cmd.as_str();
+    let first_name = c.first_name.as_deref();
+    let portfolio = state.portfolio.as_ref();
+    let scanner = &state.scanner;
+    let stats = &state.stats;
+    let start = &state.started;
+    let pm = &state.quick_pm;
     match cmd {
         "start" => {
             let name = first_name.unwrap_or("there");
@@ -95,27 +81,5 @@ pub async fn handle_command(
                  /help — this message"
             .to_string(),
         _ => format!("❓ Unknown command: /{cmd}\nTry /help"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn _assert_handle_command_is_async() {
-        fn _check<T: std::future::Future>(_: T) {}
-        fn _dummy(
-            p: &PgPortfolio,
-            n: &TelegramNotifier,
-            s: &LiveScanner,
-            h: &PolymarketClient,
-            c: &AppConfig,
-            st: &Arc<ScanStats>,
-            i: &Instant,
-        ) {
-            _check(handle_command(
-                "help", "0", "/help", None, p, n, s, h, c, st, i,
-            ));
-        }
     }
 }

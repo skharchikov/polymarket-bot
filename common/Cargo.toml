@@ -19,3 +19,8 @@ metrics-exporter-prometheus.workspace = true
 metrics-process.workspace = true
 tokio-metrics.workspace = true
 futures-util.workspace = true
+tracing-subscriber.workspace = true
+rustls.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

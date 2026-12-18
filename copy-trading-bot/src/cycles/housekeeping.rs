@@ -1,7 +1,6 @@
 use anyhow::Result;
 use std::time::Duration;
 
-use crate::live::broadcast;
 use crate::state::AppState;
 use polymarket_common::storage::portfolio::BetSide;
 
@@ -43,7 +42,7 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
                         losses = r.total_losses,
                         total_pnl = r.total_pnl,
                     );
-                    broadcast(state, &msg).await;
+                    state.broadcaster.broadcast(&msg).await;
                     tracing::info!(
                         market = %market_id,
                         strategy = %r.strategy,

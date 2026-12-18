@@ -15,24 +15,7 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // ring's provider is deprecated since rustls 0.23.48 (no post-quantum
-    // key exchange). Kept on purpose: moving to aws-lc-rs is its own change.
-    #[allow(deprecated)]
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("failed to install rustls CryptoProvider");
-
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("copy_trading_bot=info".parse()?),
-        )
-        // Colour codes only on a TTY — keeps `docker logs` greppable.
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
-        .with_target(true)
-        .init();
-
-    dotenvy::dotenv().ok();
+    polymarket_common::runtime::init_process("copy_trading_bot=info")?;
 
     let cfg = CopyTradingConfig::load()?;
     live::run_live(Arc::new(cfg)).await

@@ -57,7 +57,7 @@ pub async fn maybe_send_daily_digest(state: &AppState) -> Result<DigestOutcome> 
     match fetch_leaderboard(http, "MONTH").await {
         Ok(entries) => {
             let msg = format_top_traders_digest(&entries, cfg.digest_top_n);
-            crate::live::broadcast(state, &msg).await;
+            state.broadcaster.broadcast(&msg).await;
             portfolio.upsert_text_pub(LAST_DIGEST_KEY, &today).await?;
             tracing::info!(top_n = cfg.digest_top_n, "Sent daily top-traders digest");
             Ok(DigestOutcome::Sent)
