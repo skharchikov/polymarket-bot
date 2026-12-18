@@ -34,14 +34,14 @@ pub async fn handle_command(
                  /help — show commands"
             )
         }
-        "stats" => match portfolio.stats_summary_copy().await {
+        "stats" => match portfolio.stats_summary_copy(&state.pm).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(err = format!("{e:#}"), "Failed to build copy stats");
                 "⚠️ Failed to load stats".to_string()
             }
         },
-        "copy" => match portfolio.open_copy_summary().await {
+        "copy" => match portfolio.open_copy_summary(&state.pm).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(err = format!("{e:#}"), "Failed to build copy positions");

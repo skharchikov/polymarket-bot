@@ -19,7 +19,7 @@ const STALE_TRADE_SECS: i64 = 300; // 5 minutes
 
 /// Polymarket Data API v2 (v1 was retired 2026-11-02 and now returns 410).
 /// Docs: <https://docs.polymarket.com/api-reference/data-api/overview>
-const DATA_API: &str = "https://data-api.polymarket.com/v2";
+use polymarket_common::polymarket::DATA_API;
 /// Default HTTP timeout for all data-API calls.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Number of traders shown per period section in the inline leaderboard reply.

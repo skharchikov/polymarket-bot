@@ -11,6 +11,7 @@ use crate::scanner::copy_trader::CopyTraderMonitor;
 use crate::state::AppState;
 use crate::telegram::notifier::{BotKind, TelegramNotifier};
 use polymarket_common::metrics;
+use polymarket_common::polymarket::{CLOB_API, GAMMA_API, PolymarketClient};
 use polymarket_common::storage::postgres::PgPortfolio;
 
 /// Broadcast a message to the owner and all active subscribers.
@@ -126,6 +127,7 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
         notifier: Arc::clone(&notifier),
         monitor: Arc::clone(&monitor),
         cfg: Arc::clone(&cfg),
+        pm: PolymarketClient::with_base_urls(http.clone(), GAMMA_API, CLOB_API),
         http,
         fail_tx,
     });

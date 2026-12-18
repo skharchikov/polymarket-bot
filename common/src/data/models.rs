@@ -1,4 +1,3 @@
-use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -196,38 +195,4 @@ impl GammaMarket {
         let p: Vec<String> = serde_json::from_str(s).ok()?;
         p.first().and_then(|v| v.parse::<f64>().ok())
     }
-}
-
-const GAMMA_API: &str = "https://gamma-api.polymarket.com";
-
-/// Fetch current YES prices for a batch of market IDs concurrently.
-///
-/// Returns a `Vec<Option<f64>>` aligned with the input slice.
-pub async fn fetch_yes_prices(http: &reqwest::Client, market_ids: &[&str]) -> Vec<Option<f64>> {
-    let futs: Vec<_> = market_ids
-        .iter()
-        .map(|id| {
-            let url = format!("{GAMMA_API}/markets/{id}");
-            async move {
-                let resp = http.get(&url).send().await.ok()?;
-                let text = resp.text().await.ok()?;
-                let market: GammaMarket = serde_json::from_str(&text).ok()?;
-                market.yes_price()
-            }
-        })
-        .collect();
-    futures_util::future::join_all(futs).await
-}
-
-/// Fetch a single market by its slug from the Gamma API.
-pub async fn fetch_market_by_slug(http: &reqwest::Client, slug: &str) -> Result<GammaMarket> {
-    let url = format!("{GAMMA_API}/markets?slug={slug}");
-    let resp = http.get(&url).send().await?;
-    let text = resp.text().await?;
-    let markets: Vec<GammaMarket> = serde_json::from_str(&text)
-        .with_context(|| format!("failed to parse market slug={slug}"))?;
-    markets
-        .into_iter()
-        .next()
-        .with_context(|| format!("market slug={slug} not found"))
 }

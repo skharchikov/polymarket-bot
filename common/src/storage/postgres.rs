@@ -1,3 +1,4 @@
+use crate::polymarket::PolymarketClient;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -325,16 +326,20 @@ impl PgPortfolio {
     }
 
     /// Build a stats summary string for /stats command.
-    #[tracing::instrument(skip(self))]
-    pub async fn stats_summary(&self) -> Result<String> {
-        self.stats_summary_inner(true).await
+    #[tracing::instrument(skip(self, pm))]
+    pub async fn stats_summary(&self, pm: &PolymarketClient) -> Result<String> {
+        self.stats_summary_inner(pm, true).await
     }
 
-    pub async fn stats_summary_ml_only(&self) -> Result<String> {
-        self.stats_summary_inner(false).await
+    pub async fn stats_summary_ml_only(&self, pm: &PolymarketClient) -> Result<String> {
+        self.stats_summary_inner(pm, false).await
     }
 
-    async fn stats_summary_inner(&self, include_copy: bool) -> Result<String> {
+    async fn stats_summary_inner(
+        &self,
+        pm: &PolymarketClient,
+        include_copy: bool,
+    ) -> Result<String> {
         let starting = self.starting_bankroll().await?;
         let resolved = self.resolved_bets().await?;
         let open = self.open_bets().await?;
@@ -410,7 +415,7 @@ impl PgPortfolio {
 
         // Fetch live unrealized PnL from current market prices (split ML vs copy)
         let ((ml_unrealized, ml_exposure), (copy_unrealized, copy_exposure)) = if !open.is_empty() {
-            self.live_unrealized().await
+            self.live_unrealized(pm).await
         } else {
             ((0.0, 0.0), (0.0, 0.0))
         };
@@ -472,24 +477,24 @@ impl PgPortfolio {
     }
 
     /// Build a summary of open ML bets for /open command.
-    #[tracing::instrument(skip(self))]
-    pub async fn open_bets_summary(&self) -> Result<String> {
-        self.open_bets_summary_filtered(false).await
+    #[tracing::instrument(skip(self, pm))]
+    pub async fn open_bets_summary(&self, pm: &PolymarketClient) -> Result<String> {
+        self.open_bets_summary_filtered(pm, false).await
     }
 
     /// Build a summary of open copy-trade positions for /positions command.
-    #[tracing::instrument(skip(self))]
-    pub async fn open_copy_summary(&self) -> Result<String> {
-        self.open_bets_summary_filtered(true).await
+    #[tracing::instrument(skip(self, pm))]
+    pub async fn open_copy_summary(&self, pm: &PolymarketClient) -> Result<String> {
+        self.open_bets_summary_filtered(pm, true).await
     }
 
-    async fn open_bets_summary_filtered(&self, copy_only: bool) -> Result<String> {
-        use crate::data::models::fetch_yes_prices;
+    async fn open_bets_summary_filtered(
+        &self,
+        pm: &PolymarketClient,
+        copy_only: bool,
+    ) -> Result<String> {
         use crate::format::{self, OpenBetView};
 
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()?;
         let all_open = self.open_bets().await?;
         let open: Vec<_> = all_open
             .iter()
@@ -506,7 +511,7 @@ impl PgPortfolio {
         }
 
         let ids: Vec<&str> = open.iter().map(|b| b.market_id.as_str()).collect();
-        let prices = fetch_yes_prices(&http, &ids).await;
+        let prices = pm.yes_prices(&ids).await;
 
         let views: Vec<OpenBetView> = open
             .iter()
@@ -529,9 +534,7 @@ impl PgPortfolio {
     }
 
     /// Fetch live unrealized PnL and exposure, split into (ml, copy) tuples of (unrealized, exposure).
-    pub(super) async fn live_unrealized(&self) -> ((f64, f64), (f64, f64)) {
-        use crate::data::models::fetch_yes_prices;
-
+    pub(super) async fn live_unrealized(&self, pm: &PolymarketClient) -> ((f64, f64), (f64, f64)) {
         let open = match self.open_bets().await {
             Ok(b) => b,
             Err(_) => return ((0.0, 0.0), (0.0, 0.0)),
@@ -540,16 +543,8 @@ impl PgPortfolio {
             return ((0.0, 0.0), (0.0, 0.0));
         }
 
-        let http = match reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-        {
-            Ok(c) => c,
-            Err(_) => return ((0.0, 0.0), (0.0, 0.0)),
-        };
-
         let ids: Vec<&str> = open.iter().map(|b| b.market_id.as_str()).collect();
-        let prices = fetch_yes_prices(&http, &ids).await;
+        let prices = pm.yes_prices(&ids).await;
 
         let mut ml_unrealized = 0.0_f64;
         let mut ml_exposure = 0.0_f64;
@@ -1307,7 +1302,7 @@ impl PgPortfolio {
     }
 
     /// Backfill missing URLs for existing bets from Gamma API.
-    pub async fn backfill_urls(&self) -> Result<usize> {
+    pub async fn backfill_urls(&self, pm: &PolymarketClient) -> Result<usize> {
         let rows: Vec<(i32, String)> =
             sqlx::query_as("SELECT id, market_id FROM bets WHERE url = '' OR url IS NULL")
                 .fetch_all(&self.pool)
@@ -1316,32 +1311,9 @@ impl PgPortfolio {
             return Ok(0);
         }
 
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()?;
-
         let mut filled = 0usize;
         for (id, market_id) in &rows {
-            let url: Option<String> = async {
-                let api_url = format!("https://gamma-api.polymarket.com/markets/{market_id}");
-                let text = http.get(&api_url).send().await.ok()?.text().await.ok()?;
-                let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-                let event_slug = v["events"]
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(|e| e["slug"].as_str());
-                let market_slug = v["slug"].as_str();
-                match event_slug {
-                    Some(ev) => match market_slug {
-                        Some(mk) if mk != ev => {
-                            Some(format!("https://polymarket.com/event/{ev}/{mk}"))
-                        }
-                        _ => Some(format!("https://polymarket.com/event/{ev}")),
-                    },
-                    None => None,
-                }
-            }
-            .await;
+            let url = pm.bet_url(market_id).await;
 
             if let Some(url) = url {
                 sqlx::query("UPDATE bets SET url = $1 WHERE id = $2")

@@ -3,7 +3,6 @@ use anyhow::Result;
 use crate::live::broadcast;
 use crate::scanner::copy_trader::fetch_trader_username;
 use crate::state::AppState;
-use polymarket_common::data::models::{fetch_market_by_slug, fetch_yes_prices};
 use polymarket_common::format;
 use polymarket_common::metrics;
 use polymarket_common::pricing::kelly::fractional_kelly;
@@ -71,7 +70,7 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
         // Mirror exits: if the trader sold a position we copied, exit ours too.
         if trade.side == "SELL" {
             // Resolve slug → Gamma numeric ID to match against bets table
-            let gamma_id = match fetch_market_by_slug(&http, &trade.slug).await {
+            let gamma_id = match state.pm.market_by_slug(&trade.slug).await {
                 Ok(m) => m.market_id,
                 Err(e) => {
                     tracing::warn!(slug = %trade.slug, err = format!("{e:#}"), "Copy-exit: failed to resolve market slug");
@@ -85,11 +84,7 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
 
             if let Some(bet) = matching {
                 let ids = [bet.market_id.as_str()];
-                let yes_price = fetch_yes_prices(&http, &ids)
-                    .await
-                    .into_iter()
-                    .next()
-                    .flatten();
+                let yes_price = state.pm.yes_prices(&ids).await.into_iter().next().flatten();
 
                 let Some(current_yes_price) = yes_price else {
                     tracing::warn!(
@@ -185,7 +180,7 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
         };
 
         // Fetch market data (resolves slug → Gamma numeric ID + events)
-        let market = match fetch_market_by_slug(&http, &trade.slug).await {
+        let market = match state.pm.market_by_slug(&trade.slug).await {
             Ok(m) => m,
             Err(e) => {
                 tracing::warn!(slug = %trade.slug, err = format!("{e:#}"), "Failed to fetch market for copy-trade");
@@ -214,11 +209,7 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
         // Price drift check — skip if market has moved too far from trader's entry.
         let current_yes_price = {
             let ids = [market.market_id.as_str()];
-            fetch_yes_prices(&http, &ids)
-                .await
-                .into_iter()
-                .next()
-                .flatten()
+            state.pm.yes_prices(&ids).await.into_iter().next().flatten()
         };
         if let Some(current_yes) = current_yes_price {
             // Compare the trader's entry against the current price of the same
