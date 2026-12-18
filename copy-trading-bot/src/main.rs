@@ -1,16 +1,6 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-// Thin re-exports of polymarket-common modules so that local code can use
-// `crate::data`, `crate::storage`, etc. unchanged.
-pub use polymarket_common::data;
-pub use polymarket_common::format;
-pub use polymarket_common::metrics;
-pub use polymarket_common::model;
-pub use polymarket_common::pricing;
-pub use polymarket_common::signal;
-pub use polymarket_common::storage;
-// telegram is local so that the commands sub-module is accessible via crate::telegram
 mod telegram;
 
 mod config;

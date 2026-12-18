@@ -11,8 +11,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::CopyTradingConfig;
 use crate::scanner::copy_trader::CopyTraderMonitor;
-use crate::storage::postgres::PgPortfolio;
 use crate::telegram::notifier::TelegramNotifier;
+use polymarket_common::storage::postgres::PgPortfolio;
 
 pub struct AppState {
     pub portfolio: Arc<PgPortfolio>,

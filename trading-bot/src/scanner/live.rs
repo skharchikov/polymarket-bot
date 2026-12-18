@@ -8,39 +8,24 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+use polymarket_common::signal::SignalSource;
 use tokio::sync::RwLock;
 
 use crate::bayesian::{self, AgentAssessment, BayesianEstimate};
 use crate::calibration::CalibrationCurve;
 use crate::config::AppConfig;
-use crate::data::models::{GammaMarket, PriceTick};
 use crate::model::features::{MarketFeatures, OrderBookStats};
 use crate::model::sidecar::SidecarClient;
 use crate::rules::{GateInput, MarketReject, SkipSet, check_market, gate};
-use crate::storage::portfolio::{BetContext, BetSide};
-use crate::storage::postgres::RejectedSignal;
+use polymarket_common::data::models::{GammaMarket, PriceTick};
+use polymarket_common::storage::portfolio::{BetContext, BetSide};
+use polymarket_common::storage::postgres::RejectedSignal;
 
 use super::news::{NewsAggregator, NewsItem, NewsMatch, dedup_news};
 
 const GAMMA_API: &str = "https://gamma-api.polymarket.com";
 const CLOB_API: &str = "https://clob.polymarket.com";
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SignalSource {
-    XgBoost,
-    LlmConsensus,
-    CopyTrade,
-}
-
-impl SignalSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::XgBoost => "xgboost",
-            Self::LlmConsensus => "llm_consensus",
-            Self::CopyTrade => "copy_trade",
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct Signal {
@@ -161,7 +146,7 @@ pub struct CorrelationDecision {
     pub reason: String,
 }
 
-// RejectedSignal is imported from crate::storage::postgres (polymarket-common)
+// RejectedSignal is imported from polymarket_common::storage::postgres (polymarket-common)
 
 /// Agent roles for multi-agent consensus.
 #[derive(Debug, Clone, Copy)]
@@ -1687,7 +1672,7 @@ impl LiveScanner {
     pub async fn check_portfolio_correlation(
         &self,
         candidates: &[(String, String, BetSide)],
-        open_bets: &[crate::storage::portfolio::Bet],
+        open_bets: &[polymarket_common::storage::portfolio::Bet],
         blocked: &[(String, BetSide)],
     ) -> Result<Vec<CorrelationDecision>> {
         let mut open: Vec<(String, BetSide)> = open_bets
@@ -2116,8 +2101,8 @@ mod tests {
 
     #[test]
     fn test_summarize_history_with_data() {
-        let ticks: Vec<crate::data::models::PriceTick> = (0..20)
-            .map(|i| crate::data::models::PriceTick {
+        let ticks: Vec<polymarket_common::data::models::PriceTick> = (0..20)
+            .map(|i| polymarket_common::data::models::PriceTick {
                 t: 1000 + i,
                 p: 0.4 + (i as f64) * 0.01,
             })

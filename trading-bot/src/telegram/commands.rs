@@ -7,8 +7,8 @@ use std::time::Instant;
 use crate::config::AppConfig;
 use crate::live::ScanStats;
 use crate::scanner::live::LiveScanner;
-use crate::storage::postgres::PgPortfolio;
 use crate::telegram::notifier::TelegramNotifier;
+use polymarket_common::storage::postgres::PgPortfolio;
 
 /// Dispatch a single Telegram command and return the reply string.
 ///

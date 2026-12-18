@@ -5,9 +5,9 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Duration, Utc};
 
-use crate::data::models::GammaMarket;
-use crate::pricing::kelly::fractional_kelly;
-use crate::storage::portfolio::BetSide;
+use polymarket_common::data::models::GammaMarket;
+use polymarket_common::pricing::kelly::fractional_kelly;
+use polymarket_common::storage::portfolio::BetSide;
 
 /// Static market-eligibility thresholds (see `AppConfig::market_filter`).
 #[derive(Debug, Clone, PartialEq)]
@@ -158,8 +158,8 @@ fn expires_within(end_date: Option<&str>, max_days: i64, now: DateTime<Utc>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::models::GammaMarket;
     use chrono::{DateTime, Duration, Utc};
+    use polymarket_common::data::models::GammaMarket;
     use serde_json::json;
     use std::collections::HashSet;
 

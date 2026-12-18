@@ -1,7 +1,7 @@
 use anyhow::Result;
 
 use crate::backtest::engine::{BacktestConfig, BacktestResult, run_backtest};
-use crate::data::crawler::{Crawler, CrawlerConfig};
+use polymarket_common::data::crawler::{Crawler, CrawlerConfig};
 
 pub async fn run() -> Result<()> {
     tracing::info!("Polymarket backtest starting...");

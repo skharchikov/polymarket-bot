@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use reqwest::Client;
 use std::time::Duration;
 
-use crate::data::models::GammaMarket;
+use polymarket_common::data::models::GammaMarket;
 
 /// A news item from any source.
 #[derive(Debug, Clone)]
@@ -125,7 +125,7 @@ impl NewsAggregator {
                     title,
                     source: source.to_string(),
                     published,
-                    summary: crate::format::truncate(&clean_desc, 200),
+                    summary: polymarket_common::format::truncate(&clean_desc, 200),
                 });
             }
         }

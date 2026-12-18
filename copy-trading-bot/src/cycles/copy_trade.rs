@@ -1,14 +1,14 @@
 use anyhow::Result;
 
-use crate::data::models::{fetch_market_by_slug, fetch_yes_prices};
-use crate::format;
 use crate::live::broadcast;
-use crate::metrics;
-use crate::pricing::kelly::fractional_kelly;
 use crate::scanner::copy_trader::fetch_trader_username;
-use crate::signal::SignalSource;
 use crate::state::AppState;
-use crate::storage::portfolio::{BetSide, CopyRef, NewBet};
+use polymarket_common::data::models::{fetch_market_by_slug, fetch_yes_prices};
+use polymarket_common::format;
+use polymarket_common::metrics;
+use polymarket_common::pricing::kelly::fractional_kelly;
+use polymarket_common::signal::SignalSource;
+use polymarket_common::storage::portfolio::{BetSide, CopyRef, NewBet};
 
 /// Default bankroll for a newly followed trader.
 pub const COPY_TRADER_STARTING_BANKROLL: f64 = 1000.0;
@@ -375,21 +375,23 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
                 // Get trader's record with us
                 let trader_record = portfolio.copy_trader_record(&strategy_name).await?;
 
-                let msg = crate::format::format_copy_bet(&crate::format::CopyBetNotif {
-                    question: &format::truncate(&market.question, 60),
-                    cost: bet_amount,
-                    shares,
-                    price_cents: slipped_price * 100.0,
-                    edge_pct: edge * 100.0,
-                    kelly_pct: kelly * 100.0,
-                    ml_info: "🤖 Model: not available in copy-trading-bot",
-                    trader_display: &trader_display,
-                    wins: trader_record.0,
-                    losses: trader_record.1,
-                    trader_pnl: trader_record.2,
-                    bankroll: new_bankroll,
-                    open: open_count,
-                });
+                let msg = polymarket_common::format::format_copy_bet(
+                    &polymarket_common::format::CopyBetNotif {
+                        question: &format::truncate(&market.question, 60),
+                        cost: bet_amount,
+                        shares,
+                        price_cents: slipped_price * 100.0,
+                        edge_pct: edge * 100.0,
+                        kelly_pct: kelly * 100.0,
+                        ml_info: "🤖 Model: not available in copy-trading-bot",
+                        trader_display: &trader_display,
+                        wins: trader_record.0,
+                        losses: trader_record.1,
+                        trader_pnl: trader_record.2,
+                        bankroll: new_bankroll,
+                        open: open_count,
+                    },
+                );
                 broadcast(state, &msg).await;
                 bets_placed += 1;
             }

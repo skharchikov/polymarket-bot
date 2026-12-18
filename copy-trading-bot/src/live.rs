@@ -7,11 +7,11 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::config::CopyTradingConfig;
 use crate::cycles;
-use crate::metrics;
 use crate::scanner::copy_trader::CopyTraderMonitor;
 use crate::state::AppState;
-use crate::storage::postgres::PgPortfolio;
 use crate::telegram::notifier::{BotKind, TelegramNotifier};
+use polymarket_common::metrics;
+use polymarket_common::storage::postgres::PgPortfolio;
 
 /// Broadcast a message to the owner and all active subscribers.
 ///

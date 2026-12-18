@@ -8,11 +8,11 @@ use tokio::sync::{RwLock, mpsc};
 
 use crate::config::AppConfig;
 use crate::cycles;
-use crate::metrics;
 use crate::scanner::ws::{ActivityAlert, MarketWatcher};
-use crate::storage::postgres::PgPortfolio;
 use crate::strategy::StrategyProfile;
 use crate::telegram::notifier::{BotKind, TelegramNotifier};
+use polymarket_common::metrics;
+use polymarket_common::storage::postgres::PgPortfolio;
 
 /// Curated victory GIFs sent on winning bets.
 const VICTORY_GIFS: &[&str] = &[
@@ -476,7 +476,7 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
     tokio::spawn(async move {
         loop {
             let age = ma_scanner.model_age_secs().await;
-            crate::metrics::record_model_status(age);
+            polymarket_common::metrics::record_model_status(age);
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });

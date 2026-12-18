@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use std::time::Duration;
 
-use crate::data::models::GammaMarket;
 use crate::live::broadcast;
 use crate::state::AppState;
-use crate::storage::portfolio::BetSide;
+use polymarket_common::data::models::GammaMarket;
+use polymarket_common::storage::portfolio::BetSide;
 
 const GAMMA_API: &str = "https://gamma-api.polymarket.com";
 
