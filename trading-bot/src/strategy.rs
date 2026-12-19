@@ -64,7 +64,7 @@ const PRESETS: &[Preset] = &[
     },
 ];
 
-/// `env("{prefix}_{param}")` parsed, or `default` when unset.
+/// `env("{prefix}_{param}")` parsed, or `default` when unset or blank.
 fn env_or<T: FromStr>(
     env: &impl Fn(&str) -> Option<String>,
     prefix: &str,
@@ -75,7 +75,7 @@ where
     T::Err: std::fmt::Display,
 {
     let key = format!("{prefix}_{param}");
-    match env(&key) {
+    match env(&key).filter(|v| !v.trim().is_empty()) {
         None => Ok(default),
         Some(v) => v
             .trim()
@@ -373,6 +373,15 @@ mod tests {
         let env = env_of(&[("BALANCED_KELLY_FRACTION", "half")]);
         let err = StrategyProfile::load("balanced", env).unwrap_err();
         assert!(format!("{err:#}").contains("BALANCED_KELLY_FRACTION"));
+    }
+
+    #[test]
+    fn test_blank_env_override_uses_preset() {
+        for blank in ["", "  "] {
+            let pairs = [("BALANCED_MIN_EDGE", blank)];
+            let profiles = StrategyProfile::load("balanced", env_of(&pairs)).unwrap();
+            assert_eq!(profiles[0].min_effective_edge, 0.06);
+        }
     }
 
     #[test]
