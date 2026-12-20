@@ -34,14 +34,14 @@ pub async fn handle_command(
                  /help — show commands"
             )
         }
-        "stats" => match portfolio.stats_summary_copy().await {
+        "stats" => match portfolio.stats_summary_copy(&state.pm).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(err = format!("{e:#}"), "Failed to build copy stats");
                 "⚠️ Failed to load stats".to_string()
             }
         },
-        "copy" => match portfolio.open_copy_summary().await {
+        "copy" => match portfolio.open_copy_summary(&state.pm).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(err = format!("{e:#}"), "Failed to build copy positions");
@@ -90,7 +90,7 @@ pub async fn handle_command(
                 "🔒 Only the bot owner can view subscribers.".to_string()
             } else {
                 match portfolio.list_subscribers(notifier.bot_kind()).await {
-                    Ok(subs) => crate::format::format_subscribers(&subs),
+                    Ok(subs) => polymarket_common::format::format_subscribers(&subs),
                     Err(e) => {
                         tracing::warn!(err = format!("{e:#}"), "Failed to load subscribers");
                         "⚠️ Failed to load subscribers".to_string()

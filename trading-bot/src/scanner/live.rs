@@ -8,39 +8,22 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+use polymarket_common::polymarket::{CLOB_API, GAMMA_API, OrderBook, PolymarketClient};
+use polymarket_common::signal::SignalSource;
 use tokio::sync::RwLock;
 
 use crate::bayesian::{self, AgentAssessment, BayesianEstimate};
 use crate::calibration::CalibrationCurve;
 use crate::config::AppConfig;
-use crate::data::models::{GammaMarket, PriceTick};
 use crate::model::features::{MarketFeatures, OrderBookStats};
 use crate::model::sidecar::SidecarClient;
 use crate::rules::{GateInput, MarketReject, SkipSet, check_market, gate};
-use crate::storage::portfolio::{BetContext, BetSide};
-use crate::storage::postgres::RejectedSignal;
+use polymarket_common::data::models::{GammaMarket, PriceTick};
+use polymarket_common::storage::portfolio::{BetContext, BetSide};
+use polymarket_common::storage::postgres::RejectedSignal;
 
 use super::news::{NewsAggregator, NewsItem, NewsMatch, dedup_news};
-
-const GAMMA_API: &str = "https://gamma-api.polymarket.com";
-const CLOB_API: &str = "https://clob.polymarket.com";
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SignalSource {
-    XgBoost,
-    LlmConsensus,
-    CopyTrade,
-}
-
-impl SignalSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::XgBoost => "xgboost",
-            Self::LlmConsensus => "llm_consensus",
-            Self::CopyTrade => "copy_trade",
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct Signal {
@@ -161,7 +144,7 @@ pub struct CorrelationDecision {
     pub reason: String,
 }
 
-// RejectedSignal is imported from crate::storage::postgres (polymarket-common)
+// RejectedSignal is imported from polymarket_common::storage::postgres (polymarket-common)
 
 /// Agent roles for multi-agent consensus.
 #[derive(Debug, Clone, Copy)]
@@ -258,13 +241,34 @@ impl AgentRole {
 }
 
 pub struct LiveScanner {
-    http: Client,
+    pm: PolymarketClient,
     openai_client: openai::Client,
     news: NewsAggregator,
     pool: PgPool,
     calibration: RwLock<CalibrationCurve>,
     cfg: Arc<AppConfig>,
     sidecar: Option<SidecarClient>,
+}
+
+/// Depth, imbalance and spread of an order book. Depth and imbalance are
+/// dollar-weighted (price × size); an empty side reads as best bid 0 / best ask 1.
+fn order_book_stats(book: &OrderBook) -> OrderBookStats {
+    let bid_volume: f64 = book.bids.iter().map(|l| l.price * l.size).sum();
+    let best_bid = book.bids.iter().map(|l| l.price).fold(0.0_f64, f64::max);
+    let ask_volume: f64 = book.asks.iter().map(|l| l.price * l.size).sum();
+    let best_ask = book.asks.iter().map(|l| l.price).fold(1.0_f64, f64::min);
+
+    let total_volume = bid_volume + ask_volume;
+    let order_imbalance = if total_volume > 0.0 {
+        (bid_volume - ask_volume) / total_volume
+    } else {
+        0.0
+    };
+    OrderBookStats {
+        depth: total_volume,
+        order_imbalance,
+        spread: (best_ask - best_bid).max(0.0),
+    }
 }
 
 impl LiveScanner {
@@ -291,7 +295,7 @@ impl LiveScanner {
 
         Ok(Self {
             news: NewsAggregator::new(http.clone()),
-            http,
+            pm: PolymarketClient::with_base_urls(http, GAMMA_API, CLOB_API),
             openai_client: openai::Client::from_env()?,
             pool,
             calibration: RwLock::new(calibration),
@@ -389,165 +393,23 @@ impl LiveScanner {
             .build()
     }
 
-    pub async fn check_market_resolution(&self, market_id: &str) -> Result<Option<bool>> {
-        let url = format!("{GAMMA_API}/markets/{market_id}");
-        let resp = self.http.get(&url).send().await?;
-        let text = resp.text().await?;
-        let market: GammaMarket = serde_json::from_str(&text)
-            .with_context(|| format!("failed to parse market {market_id}"))?;
-        Ok(market.resolved_yes())
+    /// The Polymarket client this scanner reads markets through.
+    pub fn polymarket(&self) -> &PolymarketClient {
+        &self.pm
     }
 
     async fn fetch_order_book_stats(&self, token_id: &str) -> Result<OrderBookStats> {
-        let url = format!("{CLOB_API}/book?token_id={token_id}");
-        let resp: serde_json::Value = self
-            .http
-            .get(&url)
-            .send()
-            .await?
-            .json()
-            .await
-            .context("failed to parse order book")?;
-
-        let mut bid_volume = 0.0;
-        let mut best_bid = 0.0_f64;
-        if let Some(bids) = resp["bids"].as_array() {
-            for bid in bids {
-                let price = bid["price"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                let size = bid["size"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                bid_volume += price * size;
-                best_bid = best_bid.max(price);
-            }
-        }
-
-        let mut ask_volume = 0.0;
-        let mut best_ask = 1.0_f64;
-        if let Some(asks) = resp["asks"].as_array() {
-            for ask in asks {
-                let price = ask["price"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                let size = ask["size"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                ask_volume += price * size;
-                best_ask = best_ask.min(price);
-            }
-        }
-
-        let total_volume = bid_volume + ask_volume;
-        let order_imbalance = if total_volume > 0.0 {
-            (bid_volume - ask_volume) / total_volume
-        } else {
-            0.0
-        };
-        let spread = (best_ask - best_bid).max(0.0);
-        let depth = bid_volume + ask_volume;
-
-        Ok(OrderBookStats {
-            depth,
-            order_imbalance,
-            spread,
-        })
+        Ok(order_book_stats(&self.pm.order_book(token_id).await?))
     }
 
-    pub async fn fetch_active_markets(&self) -> Result<Vec<GammaMarket>> {
-        let mut all = Vec::new();
-        let mut offset = 0;
-        let page_size = 100;
-
-        loop {
-            let url = format!(
-                "{GAMMA_API}/markets?closed=false&active=true&limit={page_size}&offset={offset}&order=volumeNum&ascending=false"
-            );
-
-            let resp = self.http.get(&url).send().await.map_err(|e| {
-                tracing::warn!(
-                    err = format!("{e:#}"),
-                    offset,
-                    is_timeout = e.is_timeout(),
-                    is_connect = e.is_connect(),
-                    "Gamma API request failed"
-                );
-                e
-            })?;
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                tracing::warn!(
-                    status = %status,
-                    offset,
-                    body = &body[..body.len().min(200)],
-                    "Gamma API error response"
-                );
-                anyhow::bail!("Gamma API returned {status} at offset {offset}");
-            }
-            let text = resp.text().await?;
-            let page: Vec<GammaMarket> = serde_json::from_str(&text).with_context(|| {
-                format!(
-                    "failed to parse gamma markets (first 200 chars): {}",
-                    &text[..text.len().min(200)]
-                )
-            })?;
-
-            let count = page.len();
-            all.extend(page);
-
-            if count < page_size || all.len() >= self.cfg.max_markets_fetch {
-                break;
-            }
-            offset += count;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Ok(all)
+    async fn fetch_active_markets(&self) -> Result<Vec<GammaMarket>> {
+        self.pm.active_markets(self.cfg.max_markets_fetch).await
     }
 
-    pub async fn fetch_price_history(&self, token_id: &str) -> Result<Vec<PriceTick>> {
+    async fn fetch_price_history(&self, token_id: &str) -> Result<Vec<PriceTick>> {
         // fidelity=60 (60-min ticks) matches training (scripts/fetch_data.py) so
         // volatility/momentum see the same tick spacing at train and serve.
-        let url = format!("{CLOB_API}/prices-history?market={token_id}&interval=max&fidelity=60");
-        #[derive(serde::Deserialize)]
-        struct Resp {
-            history: Vec<PriceTick>,
-        }
-        let resp: Resp = self.http.get(&url).send().await?.json().await?;
-        Ok(resp.history)
-    }
-
-    /// Fetch current YES price for a market by ID.
-    pub async fn fetch_current_price(&self, market_id: &str) -> Result<Option<f64>> {
-        let url = format!("{GAMMA_API}/markets/{market_id}");
-        let resp = self.http.get(&url).send().await?;
-        let text = resp.text().await?;
-        let market: GammaMarket = serde_json::from_str(&text)
-            .with_context(|| format!("failed to parse market {market_id}"))?;
-        Ok(Self::get_yes_price(&market))
-    }
-
-    /// Fetch a single market using the query endpoint (includes `events` array).
-    /// The `/markets/{id}` endpoint omits events; `/markets?id={id}` includes them.
-    pub async fn fetch_market_with_events(&self, market_id: &str) -> Result<GammaMarket> {
-        let url = format!("{GAMMA_API}/markets?id={market_id}");
-        let resp = self.http.get(&url).send().await?;
-        let text = resp.text().await?;
-        let markets: Vec<GammaMarket> = serde_json::from_str(&text)
-            .with_context(|| format!("failed to parse market {market_id}"))?;
-        markets
-            .into_iter()
-            .next()
-            .with_context(|| format!("market {market_id} not found"))
-    }
-
-    fn get_yes_price(gm: &GammaMarket) -> Option<f64> {
-        gm.yes_price()
+        self.pm.price_history(token_id, Some(60)).await
     }
 
     /// Log an LLM estimate to the database for calibration tracking.
@@ -919,7 +781,7 @@ impl LiveScanner {
         // Collect features and histories for all markets
         let mut market_data: Vec<MarketDataEntry> = Vec::new();
         for market in eligible {
-            let current_price = Self::get_yes_price(market).unwrap_or(0.0);
+            let current_price = market.yes_price().unwrap_or(0.0);
             let token_id = match market.yes_token_id() {
                 Some(t) => t,
                 None => continue,
@@ -1371,7 +1233,7 @@ impl LiveScanner {
             Vec::new();
         for nm in matches.iter().take(self.cfg.max_llm_candidates * 2) {
             let token_id = nm.market.yes_token_id().unwrap();
-            let current_price = Self::get_yes_price(&nm.market).unwrap_or(0.0);
+            let current_price = nm.market.yes_price().unwrap_or(0.0);
 
             tokio::time::sleep(Duration::from_millis(100)).await;
             let book_stats = self
@@ -1579,7 +1441,7 @@ impl LiveScanner {
         }
 
         // Fetch fresh market data (query endpoint includes events for event_slug)
-        let market = self.fetch_market_with_events(market_id).await?;
+        let market = self.pm.market_with_events(market_id).await?;
 
         // Same market rules as the scan (ADR 009 sports block, skip lists, ...).
         if let Err(r) = check_market(&market, &self.cfg.market_filter(), skip, Utc::now()) {
@@ -1587,7 +1449,7 @@ impl LiveScanner {
             return Ok(None);
         }
 
-        let current_price = Self::get_yes_price(&market).unwrap_or(ws_price);
+        let current_price = market.yes_price().unwrap_or(ws_price);
         let token_id = match market.yes_token_id() {
             Some(t) => t,
             None => return Ok(None),
@@ -1687,7 +1549,7 @@ impl LiveScanner {
     pub async fn check_portfolio_correlation(
         &self,
         candidates: &[(String, String, BetSide)],
-        open_bets: &[crate::storage::portfolio::Bet],
+        open_bets: &[polymarket_common::storage::portfolio::Bet],
         blocked: &[(String, BetSide)],
     ) -> Result<Vec<CorrelationDecision>> {
         let mut open: Vec<(String, BetSide)> = open_bets
@@ -1964,6 +1826,39 @@ fn sanitize_markdown(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn order_book_stats_weights_by_dollars() {
+        use polymarket_common::polymarket::BookLevel;
+        let book = OrderBook {
+            bids: vec![
+                BookLevel {
+                    price: 0.4,
+                    size: 10.0,
+                },
+                BookLevel {
+                    price: 0.3,
+                    size: 10.0,
+                },
+            ],
+            asks: vec![BookLevel {
+                price: 0.6,
+                size: 5.0,
+            }],
+        };
+        let st = order_book_stats(&book);
+        assert!((st.depth - 10.0).abs() < 1e-9);
+        assert!((st.order_imbalance - 0.4).abs() < 1e-9);
+        assert!((st.spread - 0.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn order_book_stats_empty_book() {
+        let st = order_book_stats(&OrderBook::default());
+        assert_eq!(st.depth, 0.0);
+        assert_eq!(st.order_imbalance, 0.0);
+        assert_eq!(st.spread, 1.0);
+    }
+
     // --- AgentRole ---
 
     #[test]
@@ -2116,8 +2011,8 @@ mod tests {
 
     #[test]
     fn test_summarize_history_with_data() {
-        let ticks: Vec<crate::data::models::PriceTick> = (0..20)
-            .map(|i| crate::data::models::PriceTick {
+        let ticks: Vec<polymarket_common::data::models::PriceTick> = (0..20)
+            .map(|i| polymarket_common::data::models::PriceTick {
                 t: 1000 + i,
                 p: 0.4 + (i as f64) * 0.01,
             })

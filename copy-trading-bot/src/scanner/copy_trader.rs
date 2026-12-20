@@ -12,14 +12,14 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::time::{Duration, Instant};
 
-use crate::storage::postgres::{NewCopyTradeEvent, PgPortfolio};
+use polymarket_common::storage::postgres::{NewCopyTradeEvent, PgPortfolio};
 
 /// Trades older than this are skipped — price has likely moved too far.
 const STALE_TRADE_SECS: i64 = 300; // 5 minutes
 
 /// Polymarket Data API v2 (v1 was retired 2026-11-02 and now returns 410).
 /// Docs: <https://docs.polymarket.com/api-reference/data-api/overview>
-const DATA_API: &str = "https://data-api.polymarket.com/v2";
+use polymarket_common::polymarket::DATA_API;
 /// Default HTTP timeout for all data-API calls.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Number of traders shown per period section in the inline leaderboard reply.
@@ -272,7 +272,7 @@ pub async fn refresh_followed_trader_stats(http: &Client, portfolio: &PgPortfoli
                 if let Err(e) = portfolio
                     .update_trader_stats(
                         &trader.proxy_wallet,
-                        crate::storage::copy_trade::TraderStatsUpdate {
+                        polymarket_common::storage::copy_trade::TraderStatsUpdate {
                             rank: stats.rank,
                             pnl: Some(stats.pnl),
                             pnl_month,
@@ -383,9 +383,9 @@ fn format_leaderboard_section(entries: &[LeaderboardDisplay], show_wallets: bool
     let mut lines = Vec::with_capacity(entries.len());
 
     for entry in entries {
-        let pnl_str = crate::format::format_dollars(entry.pnl);
-        let vol_str = crate::format::format_dollars(entry.volume);
-        let link = crate::format::profile_link(&entry.name, &entry.wallet);
+        let pnl_str = polymarket_common::format::format_dollars(entry.pnl);
+        let vol_str = polymarket_common::format::format_dollars(entry.volume);
+        let link = polymarket_common::format::profile_link(&entry.name, &entry.wallet);
 
         let line = match entry.rank {
             1 => format!("🥇 {link} — PnL: {pnl_str} | Vol: {vol_str}"),
@@ -467,9 +467,9 @@ pub fn format_top_traders_digest(entries: &[LeaderboardDisplay], n: usize) -> St
         String::new(),
     ];
     for e in top {
-        let link = crate::format::profile_link(&e.name, &e.wallet);
-        let pnl = crate::format::format_dollars(e.pnl);
-        let vol = crate::format::format_dollars(e.volume);
+        let link = polymarket_common::format::profile_link(&e.name, &e.wallet);
+        let pnl = polymarket_common::format::format_dollars(e.pnl);
+        let vol = polymarket_common::format::format_dollars(e.volume);
         parts.push(format!(
             "{}. {link} — PnL: {pnl} | Vol: {vol}\n   `/follow {}`",
             e.rank, e.wallet

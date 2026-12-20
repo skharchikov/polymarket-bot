@@ -1,21 +1,16 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::time::Duration;
 
-use crate::data::models::GammaMarket;
-use crate::live::broadcast;
 use crate::state::AppState;
-use crate::storage::portfolio::BetSide;
-
-const GAMMA_API: &str = "https://gamma-api.polymarket.com";
+use polymarket_common::storage::portfolio::BetSide;
 
 pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
     let portfolio = state.portfolio.as_ref();
-    let http = &state.http;
     let open_ids = portfolio.open_copy_bet_market_ids().await?;
 
     for market_id in &open_ids {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        match check_market_resolution(http, market_id).await {
+        match state.pm.resolution(market_id).await {
             Ok(Some(yes_won)) => {
                 if let Some(r) = portfolio.resolve_bet(market_id, yes_won).await? {
                     let emoji = if r.won { "✅" } else { "❌" };
@@ -47,7 +42,7 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
                         losses = r.total_losses,
                         total_pnl = r.total_pnl,
                     );
-                    broadcast(state, &msg).await;
+                    state.broadcaster.broadcast(&msg).await;
                     tracing::info!(
                         market = %market_id,
                         strategy = %r.strategy,
@@ -70,15 +65,6 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
         "Copy housekeeping cycle complete"
     );
     Ok(())
-}
-
-async fn check_market_resolution(http: &reqwest::Client, market_id: &str) -> Result<Option<bool>> {
-    let url = format!("{GAMMA_API}/markets/{market_id}");
-    let resp = http.get(&url).send().await?;
-    let text = resp.text().await?;
-    let market: GammaMarket = serde_json::from_str(&text)
-        .with_context(|| format!("failed to parse market {market_id}"))?;
-    Ok(market.resolved_yes())
 }
 
 fn bet_roi(pnl: f64, cost: f64, entry_fee: f64) -> f64 {

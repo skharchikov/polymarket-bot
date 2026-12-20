@@ -4,7 +4,7 @@ use confique::{Config, Layer};
 
 use super::metrics::BacktestMetrics;
 use super::portfolio::{Portfolio, Side};
-use crate::data::models::{HistoricalMarket, PriceTick};
+use polymarket_common::data::models::{HistoricalMarket, PriceTick};
 
 #[derive(Config)]
 pub struct BacktestConfig {
@@ -120,8 +120,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::models::{HistoricalMarket, PriceTick};
     use chrono::Utc;
+    use polymarket_common::data::models::{HistoricalMarket, PriceTick};
 
     fn make_market(id: &str, prices: Vec<f64>, resolved_yes: bool) -> HistoricalMarket {
         HistoricalMarket {

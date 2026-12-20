@@ -8,8 +8,8 @@ pub use housekeeping::housekeeping_cycle;
 
 use crate::rules::SkipSet;
 use crate::scanner::live::{CorrelationDecision, LiveScanner};
-use crate::storage::portfolio::BetSide;
-use crate::storage::postgres::PgPortfolio;
+use polymarket_common::storage::portfolio::BetSide;
+use polymarket_common::storage::postgres::PgPortfolio;
 
 /// Skip set for the scheduled scan: open, recently rejected (6h) and resolved
 /// markets, plus events with an open ML bet (copy bets don't block ML).

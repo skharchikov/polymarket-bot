@@ -4,26 +4,22 @@ use std::time::Duration;
 
 use tokio::sync::{RwLock, mpsc};
 
-use crate::config::AppConfig;
-use crate::format;
-use crate::live::broadcast;
-use crate::metrics;
-use crate::scanner::live::LiveScanner;
 use crate::scanner::ws::ActivityAlert;
-use crate::storage::portfolio::{BetSide, NewBet};
-use crate::storage::postgres::PgPortfolio;
-use crate::strategy::StrategyProfile;
-use crate::telegram::notifier::TelegramNotifier;
+use crate::state::AppState;
+use polymarket_common::format;
+use polymarket_common::metrics;
+use polymarket_common::storage::portfolio::{BetSide, NewBet};
 
 pub async fn alert_loop(
+    state: Arc<AppState>,
     mut alert_rx: mpsc::Receiver<ActivityAlert>,
-    scanner: Arc<LiveScanner>,
-    portfolio: Arc<PgPortfolio>,
-    notifier: Arc<TelegramNotifier>,
-    strategies: Arc<Vec<StrategyProfile>>,
-    cfg: Arc<AppConfig>,
     token_map: Arc<RwLock<HashMap<String, String>>>,
 ) {
+    let scanner = &state.scanner;
+    let portfolio = state.portfolio.as_ref();
+    let notifier = state.notifier.as_ref();
+    let strategies = state.strategies.as_slice();
+    let cfg = state.cfg.as_ref();
     // Throttle: don't re-assess same market within 15 minutes
     let mut last_assessed: HashMap<String, std::time::Instant> = HashMap::new();
     // Global WS cooldown: max 1 WS-triggered bet per 10 minutes
@@ -109,7 +105,7 @@ pub async fn alert_loop(
         );
 
         // Fail closed: without the skip set we can't rule out held events.
-        let skip = match super::ws_skip_set(&portfolio).await {
+        let skip = match super::ws_skip_set(portfolio).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(
@@ -137,8 +133,7 @@ pub async fn alert_loop(
                     signal.side,
                 )];
                 let corr_decisions =
-                    super::portfolio_correlation_check(&scanner, &portfolio, &corr_candidates)
-                        .await;
+                    super::portfolio_correlation_check(scanner, portfolio, &corr_candidates).await;
                 let corr_reason = corr_decisions
                     .first()
                     .map(|d| d.reason.clone())
@@ -266,7 +261,7 @@ pub async fn alert_loop(
                                 bankroll = new_bankroll,
                                 corr_reason = corr_reason,
                             );
-                            broadcast(&notifier, &portfolio, &msg).await;
+                            state.broadcaster.broadcast(&msg).await;
                             break;
                         }
                         Err(e) => {
