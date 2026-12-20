@@ -51,7 +51,7 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
         .await
         .expect("failed to init scanner");
 
-    let strategies = StrategyProfile::from_config(&cfg);
+    let strategies = StrategyProfile::load_from_env(&cfg.strategies)?;
     let strategy_names: Vec<String> = strategies.iter().map(|s| s.name.clone()).collect();
     portfolio
         .init_strategy_bankrolls(&strategy_names, cfg.strategy_bankroll)
