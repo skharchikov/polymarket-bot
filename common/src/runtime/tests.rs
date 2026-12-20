@@ -74,32 +74,9 @@ async fn prune_worker_survives_deactivate_errors() {
 }
 
 #[test]
-fn incoming_command_from_poll_tuple() {
-    let c = IncomingCommand::from((
-        "1".to_string(),
-        "stats".to_string(),
-        Some("u".to_string()),
-        None,
-        "/stats now".to_string(),
-    ));
-    assert_eq!(c.chat_id, "1");
-    assert_eq!(c.cmd, "stats");
-    assert_eq!(c.username.as_deref(), Some("u"));
-    assert_eq!(c.first_name, None);
-    assert_eq!(c.full_text, "/stats now");
-}
-
-#[test]
-fn new_user_message_names_user() {
-    let c = IncomingCommand {
-        chat_id: "42".to_string(),
-        cmd: "start".to_string(),
-        username: None,
-        first_name: Some("Ann".to_string()),
-        full_text: "/start".to_string(),
-    };
+fn new_user_message_escapes_names() {
     assert_eq!(
-        new_user_message(&c),
-        "🆕 *New user joined*\n\n👤 Ann (@—)\n🆔 `42`"
+        new_user_message("42", None, Some("Ann <3")),
+        "🆕 <b>New user joined</b>\n\n👤 Ann &lt;3 (@—)\n🆔 <code>42</code>"
     );
 }

@@ -399,6 +399,7 @@ impl LiveScanner {
                     fear_greed: String::new(),
                     book_depth: c.book_stats.depth,
                     news_headlines,
+                    signal: None,
                 },
                 features: Some(signal_features),
             });

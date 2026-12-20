@@ -3,7 +3,7 @@ use std::str::FromStr;
 use anyhow::{Result, anyhow};
 
 use crate::scanner::signal::Signal;
-pub use polymarket_common::format::{source_icon, strategy_label};
+pub use polymarket_common::format::strategy_label;
 use polymarket_common::pricing::kelly::fractional_kelly;
 use polymarket_common::signal::SignalSource;
 

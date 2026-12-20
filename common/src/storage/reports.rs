@@ -157,63 +157,6 @@ impl PgPortfolio {
         Ok(crate::format::format_stats(&stats_data))
     }
 
-    /// Build a summary of open ML bets for /open command.
-    #[tracing::instrument(skip(self, pm))]
-    pub async fn open_bets_summary(&self, pm: &PolymarketClient) -> Result<String> {
-        self.open_bets_summary_filtered(pm, false).await
-    }
-
-    /// Build a summary of open copy-trade positions for /positions command.
-    #[tracing::instrument(skip(self, pm))]
-    pub async fn open_copy_summary(&self, pm: &PolymarketClient) -> Result<String> {
-        self.open_bets_summary_filtered(pm, true).await
-    }
-
-    pub(super) async fn open_bets_summary_filtered(
-        &self,
-        pm: &PolymarketClient,
-        copy_only: bool,
-    ) -> Result<String> {
-        use crate::format::{self, OpenBetView};
-
-        let all_open = self.open_bets().await?;
-        let open: Vec<_> = all_open
-            .iter()
-            .filter(|b| (b.ledger() == Ledger::Copy) == copy_only)
-            .collect();
-
-        let empty_msg = if copy_only {
-            "📭 No open copy-trade positions"
-        } else {
-            "📭 No open model positions"
-        };
-        if open.is_empty() {
-            return Ok(empty_msg.to_string());
-        }
-
-        let ids: Vec<&str> = open.iter().map(|b| b.market_id.as_str()).collect();
-        let prices = pm.yes_prices(&ids).await;
-
-        let views: Vec<OpenBetView> = open
-            .iter()
-            .zip(prices)
-            .map(|(bet, yes_price)| {
-                let poly_url = if bet.url.is_empty() {
-                    None
-                } else {
-                    Some(bet.url.clone())
-                };
-                OpenBetView {
-                    bet,
-                    current_yes_price: yes_price,
-                    poly_url,
-                }
-            })
-            .collect();
-
-        Ok(format::format_open_bets(&views, false))
-    }
-
     /// Fetch live unrealized PnL and exposure, split into (ml, copy) tuples of (unrealized, exposure).
     pub(super) async fn live_unrealized(&self, pm: &PolymarketClient) -> ((f64, f64), (f64, f64)) {
         let open = match self.open_bets().await {

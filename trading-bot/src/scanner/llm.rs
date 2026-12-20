@@ -198,14 +198,6 @@ pub(super) fn parse_llm_response(response: &str) -> Result<LlmEstimate> {
     }
 }
 
-/// Strip characters that break Telegram MarkdownV1 inside italic `_..._` blocks.
-pub(super) fn sanitize_markdown(s: &str) -> String {
-    s.replace(['_', '*'], " ")
-        .replace('`', "'")
-        .replace('[', "(")
-        .replace(']', ")")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,23 +319,6 @@ mod tests {
     #[test]
     fn test_parse_invalid_json_fails() {
         assert!(parse_llm_response("not json at all").is_err());
-    }
-
-    #[test]
-    fn test_sanitize_strips_markdown_chars() {
-        let input = "BTC_price *surged* to `$100k` [link]";
-        let result = sanitize_markdown(input);
-        assert!(!result.contains('_'));
-        assert!(!result.contains('*'));
-        assert!(!result.contains('`'));
-        assert!(!result.contains('['));
-        assert!(!result.contains(']'));
-    }
-
-    #[test]
-    fn test_sanitize_preserves_normal_text() {
-        let input = "Bitcoin rose 5% today";
-        assert_eq!(sanitize_markdown(input), input);
     }
 
     #[test]

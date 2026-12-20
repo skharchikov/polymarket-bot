@@ -122,6 +122,7 @@ impl LiveScanner {
                 fear_greed: String::new(),
                 book_depth: 0.0,
                 news_headlines: Vec::new(),
+                signal: None,
             },
             features: Some(features),
         }))

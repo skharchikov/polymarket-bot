@@ -2,10 +2,13 @@ use anyhow::Result;
 use std::time::Duration;
 
 use crate::state::AppState;
-use crate::strategy;
+use crate::telegram::routes::Route;
 use polymarket_common::format;
 use polymarket_common::metrics;
 use polymarket_common::storage::portfolio::{BetSide, Ledger};
+use polymarket_common::telegram::html;
+use polymarket_common::telegram::keyboard::{Button, Keyboard};
+use polymarket_common::telegram::screen::Screen;
 
 /// Curated victory GIFs sent on winning bets.
 const VICTORY_GIFS: &[&str] = &[
@@ -51,45 +54,13 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
                     tracing::warn!(err = format!("{e:#}"), "Failed to resolve LLM estimates");
                 }
                 if let Some(r) = portfolio.resolve_bet(market_id, yes_won).await? {
-                    let emoji = if r.won { "✅" } else { "❌" };
                     let result_label = if r.won { "WON" } else { "LOST" };
-                    let roi = bet_roi(r.pnl, r.cost, r.entry_fee);
-                    let strat_label = strategy::strategy_label(&r.strategy);
-                    let src_icon = strategy::source_icon(&r.source);
-                    let side_emoji = match r.side {
-                        BetSide::Yes => "🟢 YES",
-                        BetSide::No => "🔴 NO",
-                    };
-                    let msg = format!(
-                        "{emoji} *Bet {result_label}* ({strat_label} {strat})\n\n\
-                         📋 _{question}_\n\
-                         🎲 Side: *{side}* — {shares:.1} shares @ `{price:.1}¢`\n\
-                         {src_icon} Edge: `+{edge:.1}%` | Conf: `{conf:.0}%`\n\
-                         💵 Stake: `€{cost:.2}` → PnL: `€{pnl:+.2}` ({roi:+.0}%)\n\n\
-                         💰 Strategy bankroll: `€{bankroll:.2}`\n\
-                         📊 Strategy: {sw}W/{sl}L `€{sp:+.2}` | All: {wins}W/{losses}L `€{total_pnl:+.2}`",
-                        strat = r.strategy,
-                        question = r.question,
-                        side = side_emoji,
-                        shares = r.shares,
-                        price = r.entry_price * 100.0,
-                        edge = r.edge * 100.0,
-                        conf = r.confidence * 100.0,
-                        cost = r.cost,
-                        pnl = r.pnl,
-                        bankroll = r.bankroll,
-                        sw = r.strat_wins,
-                        sl = r.strat_losses,
-                        sp = r.strat_pnl,
-                        wins = r.total_wins,
-                        losses = r.total_losses,
-                        total_pnl = r.total_pnl,
-                    );
-                    state.broadcaster.broadcast(&msg).await;
-                    if r.won && r.cost > 0.0 && r.pnl / r.cost >= 1.5 {
-                        let gif = random_victory_gif();
-                        state.broadcaster.broadcast_animation(gif).await;
-                    }
+                    let gif =
+                        (r.won && r.cost > 0.0 && r.pnl / r.cost >= 1.5).then(random_victory_gif);
+                    state
+                        .broadcaster
+                        .close("bet_alert", &r, None, None, gif)
+                        .await;
                     metrics::record_resolution(&r.strategy, r.won, r.pnl);
                     metrics::record_bankroll(&r.strategy, r.bankroll);
                     tracing::info!(
@@ -118,7 +89,20 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
     if portfolio.should_send_daily_report().await? && has_bets {
         portfolio.take_snapshot().await?;
         let report = portfolio.daily_summary().await?;
-        state.broadcaster.broadcast(&report).await;
+        let screen = Screen {
+            text: report,
+            keyboard: Keyboard::new().row(vec![
+                Button::cb("🎯 Open bets", Route::Open { page: 0 }.to_data()),
+                Button::cb("📊 Portfolio", Route::Portfolio.to_data()),
+            ]),
+            footer: true,
+        };
+        state.broadcaster.broadcast_card(|_| screen.clone()).await;
+        match portfolio.prune_cards(60).await {
+            Ok(n) if n > 0 => tracing::info!(removed = n, "Pruned old telegram card ids"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(err = format!("{e:#}"), "Failed to prune card ids"),
+        }
         portfolio.mark_daily_report_sent().await?;
         tracing::info!("Daily report sent");
     }
@@ -146,7 +130,6 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
                     views.push(format::OpenBetView {
                         bet,
                         current_yes_price: None,
-                        poly_url: None,
                     });
                     continue;
                 }
@@ -155,7 +138,6 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
                     views.push(format::OpenBetView {
                         bet,
                         current_yes_price: None,
-                        poly_url: None,
                     });
                     continue;
                 }
@@ -209,35 +191,17 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
             if let Some(reason) = exit_reason {
                 match portfolio.early_exit(bet.id, current, &reason).await {
                     Ok(Some(r)) => {
-                        let strat_label = strategy::strategy_label(&r.strategy);
-                        let side_emoji = match r.side {
-                            BetSide::Yes => "🟢 YES",
-                            BetSide::No => "🔴 NO",
-                        };
-                        let msg = format!(
-                            "🚨 *Early Exit* ({strat_label} {strat})\n\n\
-                             📋 _{question}_\n\
-                             🎲 Side: *{side}* — {shares:.1} shares @ `{entry:.1}¢` → `{now:.1}¢`\n\
-                             💡 Reason: {reason}\n\
-                             💵 PnL: `€{pnl:+.2}`\n\n\
-                             💰 Strategy bankroll: `€{bankroll:.2}`\n\
-                             📊 Strategy: {sw}W/{sl}L `€{sp:+.2}` | All: {wins}W/{losses}L `€{total_pnl:+.2}`",
-                            strat = r.strategy,
-                            question = r.question,
-                            side = side_emoji,
-                            shares = r.shares,
-                            entry = r.entry_price * 100.0,
-                            now = current * 100.0,
-                            pnl = r.pnl,
-                            bankroll = r.bankroll,
-                            sw = r.strat_wins,
-                            sl = r.strat_losses,
-                            sp = r.strat_pnl,
-                            wins = r.total_wins,
-                            losses = r.total_losses,
-                            total_pnl = r.total_pnl,
-                        );
-                        state.broadcaster.broadcast(&msg).await;
+                        let extra = format!("💡 Reason: {}", html::escape(&reason));
+                        state
+                            .broadcaster
+                            .close(
+                                "bet_alert",
+                                &r,
+                                Some(bet.side.price_from_yes(current)),
+                                Some(&extra),
+                                None,
+                            )
+                            .await;
                         tracing::info!(
                             market = %bet.question,
                             strategy = %r.strategy,
@@ -255,7 +219,6 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
             views.push(format::OpenBetView {
                 bet,
                 current_yes_price: Some(current),
-                poly_url: None,
             });
         }
 
@@ -275,6 +238,7 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn bet_roi(pnl: f64, cost: f64, entry_fee: f64) -> f64 {
     let total_invested = cost + entry_fee;
     if total_invested > 0.0 {

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::config::CopyTradingConfig;
 use crate::scanner::copy_trader::CopyTraderMonitor;
+use crate::scanner::leaderboard_cache::LeaderboardCache;
 use crate::telegram::notifier::TelegramNotifier;
 use polymarket_common::polymarket::PolymarketClient;
 use polymarket_common::runtime::Broadcaster;
@@ -22,6 +23,11 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// Gamma/CLOB market lookups (shares `http`).
     pub pm: PolymarketClient,
+    /// Short-timeout client for button taps and commands: a slow Gamma must
+    /// not stall a Telegram reply.
+    pub quick_pm: PolymarketClient,
+    /// Short-TTL leaderboard cache.
+    pub leaderboard: LeaderboardCache,
     /// Sends to owner + subscribers; prunes unreachable chats in the background.
     pub broadcaster: Broadcaster,
 }

@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use sqlx::PgPool;
 use sqlx::postgres::PgConnectOptions;
 
+use crate::telegram::html;
 use crate::telegram::notifier::TelegramNotifier;
 
 /// Number of connection attempts before giving up and letting the container
@@ -110,16 +111,18 @@ pub async fn connect_or_alert(
     None
 }
 
-/// Telegram (Markdown v1) alert body. The error goes in a code block with
-/// backticks stripped so `_`/`*` in it can't break the Markdown parse.
+/// Telegram (HTML) alert body. The error goes in a `<pre>` block, escaped so
+/// `<`, `>` and `&` in it can't break the HTML parse.
 fn db_unavailable_message(bot_name: &str, err_text: &str) -> String {
-    let err: String = err_text.replace('`', "'").chars().take(1500).collect();
+    let err: String = err_text.chars().take(1500).collect();
     format!(
-        "🚨 *{bot_name}: database unavailable — bot halted*\n\n\
+        "🚨 <b>{bot}: database unavailable — bot halted</b>\n\n\
          Gave up after {MAX_ATTEMPTS} connection attempts.\n\
-         ```\n{err}\n```\n\
-         Check: `docker compose ps postgres` and `docker compose logs --tail=50 postgres`\n\
-         Then resume: `docker compose restart <service>`"
+         <pre>{err}</pre>\n\
+         Check: <code>docker compose ps postgres</code> and <code>docker compose logs --tail=50 postgres</code>\n\
+         Then resume: <code>docker compose restart &lt;service&gt;</code>",
+        bot = html::escape(bot_name),
+        err = html::escape(&err),
     )
 }
 
@@ -128,11 +131,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_db_unavailable_message_sanitises_backticks() {
-        let msg = db_unavailable_message("Copy Trading Bot", "bad `thing` at postgres_host");
-        assert!(msg.contains("Copy Trading Bot: database unavailable"));
-        assert!(msg.contains("bad 'thing' at postgres_host"));
-        // Only the fences/inline code we added contain backticks.
-        assert_eq!(msg.matches('`').count(), 3 + 3 + 2 + 2 + 2);
+    fn test_db_unavailable_message_escapes_html() {
+        let msg = db_unavailable_message("Bot", "bad <thing> & co");
+        assert!(
+            msg.contains("<pre>bad &lt;thing&gt; &amp; co</pre>"),
+            "{msg}"
+        );
+        assert!(msg.contains("<b>Bot: database unavailable"), "{msg}");
     }
 }

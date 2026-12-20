@@ -55,6 +55,17 @@ impl PgPortfolio {
         self.upsert_text(key, val).await
     }
 
+    /// Whether new entries are paused for a strategy (kv `paused:<strategy>` == "1").
+    pub async fn is_strategy_paused(&self, strategy: &str) -> Result<bool> {
+        Ok(self.get_text(&format!("paused:{strategy}")).await? == "1")
+    }
+
+    /// Pause or resume new entries for a strategy.
+    pub async fn set_strategy_paused(&self, strategy: &str, paused: bool) -> Result<()> {
+        self.upsert_text(&format!("paused:{strategy}"), if paused { "1" } else { "" })
+            .await
+    }
+
     pub(super) async fn upsert_f64(&self, key: &str, val: f64) -> Result<()> {
         sqlx::query(
             "INSERT INTO portfolio (key, value_f64) VALUES ($1, $2) \

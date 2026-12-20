@@ -1,40 +1,34 @@
 //! Shared Telegram message formatting utilities.
 
-use crate::storage::portfolio::{Bet, BetSide};
+use crate::storage::portfolio::Bet;
+use crate::telegram::cards::money;
+use crate::telegram::html;
+use crate::telegram::notifier::TELEGRAM_MAX_CHARS;
 
-/// Escape Telegram legacy-Markdown special characters in user-supplied strings.
+/// Render a trader's display name as an HTML link to their Polymarket profile.
 ///
-/// Prevents names from external APIs from breaking `parse_mode=Markdown` messages.
-pub fn escape_markdown(s: &str) -> String {
-    // Escape `\` first so subsequent replacements don't double-escape.
-    s.replace('\\', "\\\\")
-        .replace('_', "\\_")
-        .replace('*', "\\*")
-        .replace('[', "\\[")
-        .replace(']', "\\]")
-        .replace('`', "\\`")
-}
-
-/// Render a trader's display name as a Markdown link to their Polymarket profile.
-///
-/// Strips Markdown-significant chars from the link text (legacy Markdown can't
-/// escape inside entities) and falls back to a wallet prefix when the name is
-/// empty, so the link text is never empty.
+/// Falls back to a wallet prefix when the name is blank, so the link text is
+/// never empty. Text and URL are escaped by [`html::link`].
 pub fn profile_link(name: &str, wallet: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .filter(|c| !matches!(c, '[' | ']' | '(' | ')' | '_' | '*' | '`' | '\\'))
-        .collect();
-    let cleaned = cleaned.trim();
+    let name = name.trim();
     let short = &wallet[..8.min(wallet.len())];
-    let text = if !cleaned.is_empty() {
-        cleaned
+    let text = if !name.is_empty() {
+        name
     } else if !short.is_empty() {
         short
     } else {
         "trader"
     };
-    format!("[{text}](https://polymarket.com/profile/{wallet})")
+    html::link(text, &format!("https://polymarket.com/profile/{wallet}"))
+}
+
+/// A name the trader chose. Accounts without one report their wallet address
+/// plus a timestamp, which is dropped along with blanks.
+pub fn chosen_name(name: String) -> Option<String> {
+    let auto = name.strip_prefix("0x").is_some_and(|rest| {
+        rest.len() >= 40 && rest.bytes().take(40).all(|b| b.is_ascii_hexdigit())
+    });
+    (!auto && !name.trim().is_empty()).then_some(name)
 }
 
 /// Get emoji label for a strategy name.
@@ -86,12 +80,11 @@ pub fn win_rate(wins: usize, losses: usize) -> f64 {
 pub struct OpenBetView<'a> {
     pub bet: &'a Bet,
     pub current_yes_price: Option<f64>,
-    pub poly_url: Option<String>,
 }
 
 impl<'a> OpenBetView<'a> {
     /// Current price on the bet's side.
-    fn current_price(&self) -> Option<f64> {
+    pub fn current_price(&self) -> Option<f64> {
         self.current_yes_price
             .map(|p| self.bet.side.price_from_yes(p))
     }
@@ -101,134 +94,6 @@ impl<'a> OpenBetView<'a> {
         self.current_price()
             .map(|cur| self.bet.shares * cur - self.bet.cost)
     }
-}
-
-/// Format the open-bets block used in both /open
-///
-/// `compact = true`  → one-liner per bet
-/// `compact = false` → full detail per bet (/open command)
-pub fn format_open_bets(views: &[OpenBetView], compact: bool) -> String {
-    if views.is_empty() {
-        return "📭 No open bets".to_string();
-    }
-
-    let mut lines = Vec::with_capacity(views.len());
-    let mut total_cost = 0.0_f64;
-    let mut total_unrealized = 0.0_f64;
-
-    for v in views {
-        let bet = v.bet;
-        total_cost += bet.cost;
-
-        let strat_label = strategy_label(&bet.strategy);
-        let side_emoji = match bet.side {
-            BetSide::Yes => "🟢 YES",
-            BetSide::No => "🔴 NO",
-        };
-
-        let (pnl_str, _unrealized) = match v.unrealized() {
-            Some(u) => {
-                total_unrealized += u;
-                let pct = if bet.cost > 0.0 {
-                    u / bet.cost * 100.0
-                } else {
-                    0.0
-                };
-                (format!("€{u:+.2} ({pct:+.0}%)"), u)
-            }
-            None => ("n/a".to_string(), 0.0),
-        };
-
-        if compact {
-            let cur_str = match v.current_price() {
-                Some(p) => format!("{:.0}¢", p * 100.0),
-                None => "?".to_string(),
-            };
-            let arrow = match v.unrealized() {
-                Some(u) if u > 0.01 => "📈",
-                Some(u) if u < -0.01 => "📉",
-                _ => "➡️",
-            };
-            lines.push(format!(
-                "{arrow} {strat_label} {side} _{q}_ `{entry:.0}¢→{cur}` `{pnl}`",
-                side = side_emoji,
-                q = truncate(&bet.question, 35),
-                entry = bet.entry_price * 100.0,
-                cur = cur_str,
-                pnl = pnl_str,
-            ));
-        } else {
-            let source_icon = source_icon(&bet.source);
-            let age_days = (chrono::Utc::now() - bet.placed_at).num_hours() as f64 / 24.0;
-            let expires = format_expires(bet.end_date.as_deref());
-
-            let cur_pnl = match v.current_price() {
-                Some(cur) => format!(
-                    " | PnL `{pnl}` @ `{cur:.1}¢`",
-                    pnl = pnl_str,
-                    cur = cur * 100.0,
-                ),
-                None => String::new(),
-            };
-
-            let q = truncate(&bet.question, 50);
-            let q_safe: String = q
-                .chars()
-                .filter(|c| !matches!(c, '[' | ']' | '(' | ')'))
-                .collect();
-            let q_link = match &v.poly_url {
-                Some(url) if !url.is_empty() => format!("[{q_safe}]({url})"),
-                _ => q_safe,
-            };
-
-            lines.push(format!(
-                "{strat_label} *{side}* `€{cost:.2}` → {shares:.1} shares @ `{price:.1}¢`\n\
-                 \u{00a0}\u{00a0}📋 {q_link}\n\
-                 \u{00a0}\u{00a0}{source_icon} Edge: `{edge:+.1}%` | Conf: `{conf:.0}%`{cur_pnl}\n\
-                 \u{00a0}\u{00a0}⏰ {expires} ({age:.0}d ago)",
-                side = side_emoji,
-                cost = bet.cost,
-                shares = bet.shares,
-                price = bet.entry_price * 100.0,
-                edge = bet.edge * 100.0,
-                conf = bet.confidence * 100.0,
-                age = age_days,
-            ));
-        }
-    }
-
-    let unrealized_pct = if total_cost > 0.0 {
-        total_unrealized / total_cost * 100.0
-    } else {
-        0.0
-    };
-
-    let header = format!(
-        "🔓 *Open Bets* ({count})\n\
-         💰 At risk: `€{total_cost:.2}` | Unrealized: `€{total_unrealized:+.2}` ({unrealized_pct:+.1}%)",
-        count = views.len(),
-    );
-
-    let separator = if compact { "\n" } else { "\n\n" };
-    format!("{header}\n\n{}", lines.join(separator))
-}
-
-fn format_expires(end_date: Option<&str>) -> String {
-    end_date
-        .and_then(|d| {
-            chrono::DateTime::parse_from_rfc3339(d)
-                .map(|dt| dt.with_timezone(&chrono::Utc))
-                .or_else(|_| {
-                    chrono::NaiveDateTime::parse_from_str(d, "%Y-%m-%dT%H:%M:%SZ")
-                        .map(|n| n.and_utc())
-                })
-                .ok()
-        })
-        .map(|dt| {
-            let days_left = (dt - chrono::Utc::now()).num_days();
-            format!("{days_left}d left")
-        })
-        .unwrap_or_default()
 }
 
 pub fn truncate(s: &str, max: usize) -> String {
@@ -297,7 +162,7 @@ pub fn format_stats(data: &StatsData) -> String {
 
     let ml_unrealized_section = if data.total_open > 0 {
         format!(
-            "\n📈 Unrealized: `€{:+.2}` (€{:.2} deployed)\n",
+            "\n📈 Unrealized: <code>€{:+.2}</code> (€{:.2} deployed)\n",
             data.ml_unrealized, data.ml_exposure
         )
     } else {
@@ -311,11 +176,11 @@ pub fn format_stats(data: &StatsData) -> String {
             let label = strategy_label(&s.name);
             let s_wr = win_rate(s.wins, s.losses);
             format!(
-                "{label} *{name}*\n\
-                 \u{00a0}\u{00a0}💰 `€{bankroll:.2}` | ROI `{roi:+.1}%`\n\
-                 \u{00a0}\u{00a0}💵 PnL `€{pnl:+.2}` | {wins}W/{losses}L ({wr:.0}%)\n\
+                "{label} <b>{name}</b>\n\
+                 \u{00a0}\u{00a0}💰 <code>€{bankroll:.2}</code> | ROI <code>{roi:+.1}%</code>\n\
+                 \u{00a0}\u{00a0}💵 PnL <code>€{pnl:+.2}</code> | {wins}W/{losses}L ({wr:.0}%)\n\
                  \u{00a0}\u{00a0}🔓 {open} open",
-                name = s.name,
+                name = html::escape(&s.name),
                 bankroll = s.bankroll,
                 roi = s.roi,
                 pnl = s.pnl,
@@ -332,8 +197,8 @@ pub fn format_stats(data: &StatsData) -> String {
         let label = source_icon(&src.name);
         let src_wr = win_rate(src.wins, src.losses);
         source_lines.push(format!(
-            "{label} *{name}*: {wins}W/{losses}L ({wr:.0}%) | PnL `€{pnl:+.2}`",
-            name = src.name,
+            "{label} <b>{name}</b>: {wins}W/{losses}L ({wr:.0}%) | PnL <code>€{pnl:+.2}</code>",
+            name = html::escape(&src.name),
             wins = src.wins,
             losses = src.losses,
             wr = src_wr,
@@ -343,7 +208,7 @@ pub fn format_stats(data: &StatsData) -> String {
     let source_section = if source_lines.is_empty() {
         String::new()
     } else {
-        format!("\n\n📡 *By Source*\n{}", source_lines.join("\n"))
+        format!("\n\n📡 <b>By Source</b>\n{}", source_lines.join("\n"))
     };
 
     let copy_bankroll = data
@@ -355,7 +220,7 @@ pub fn format_stats(data: &StatsData) -> String {
 
     let bankroll_line = if copy_bankroll > 0.0 {
         format!(
-            "💰 Bankroll: `€{total:.2}` (ML `€{ml:.2}` + Copy `€{copy:.2}`) | started: `€{starting:.2}`",
+            "💰 Bankroll: <code>€{total:.2}</code> (ML <code>€{ml:.2}</code> + Copy <code>€{copy:.2}</code>) | started: <code>€{starting:.2}</code>",
             total = total_bankroll,
             ml = data.ml_bankroll,
             copy = copy_bankroll,
@@ -363,7 +228,7 @@ pub fn format_stats(data: &StatsData) -> String {
         )
     } else {
         format!(
-            "💰 Bankroll: `€{:.2}` (started: `€{:.2}`)",
+            "💰 Bankroll: <code>€{:.2}</code> (started: <code>€{:.2}</code>)",
             data.ml_bankroll, data.starting,
         )
     };
@@ -373,15 +238,15 @@ pub fn format_stats(data: &StatsData) -> String {
             let copy_wr = win_rate(ct.wins, ct.losses);
             let copy_unrealized = if ct.open > 0 {
                 format!(
-                    "\n  📈 Unrealized: `€{:+.2}` (€{:.2} deployed)",
+                    "\n  📈 Unrealized: <code>€{:+.2}</code> (€{:.2} deployed)",
                     ct.unrealized, ct.exposure
                 )
             } else {
                 String::new()
             };
             format!(
-                "\n\n👥 *Copy Trading* ({} traders)\n\
-                 \u{00a0}\u{00a0}💰 `€{bankroll:.2}` | PnL `€{pnl:+.2}`\n\
+                "\n\n👥 <b>Copy Trading</b> ({} traders)\n\
+                 \u{00a0}\u{00a0}💰 <code>€{bankroll:.2}</code> | PnL <code>€{pnl:+.2}</code>\n\
                  \u{00a0}\u{00a0}📋 {wins}W/{losses}L ({wr:.0}%) | {open} open{copy_unrealized}",
                 ct.traders,
                 bankroll = ct.bankroll,
@@ -396,9 +261,9 @@ pub fn format_stats(data: &StatsData) -> String {
     };
 
     format!(
-        "📊 *Bot Statistics*\n\n\
+        "📊 <b>Bot Statistics</b>\n\n\
          {bankroll_line}\n\
-         💵 ML PnL: `€{pnl:+.2}` | ROI: `{roi:+.1}%`\n\
+         💵 ML PnL: <code>€{pnl:+.2}</code> | ROI: <code>{roi:+.1}%</code>\n\
          {ml_unrealized_section}\
          📋 {wins}W / {losses}L ({wr:.0}%) | {open} open\n\n\
          {strat_details}{source_section}{copy_section}",
@@ -429,19 +294,22 @@ pub struct CopyStatsData {
 /// Render the copy-trading `/stats` message.
 pub fn format_copy_stats(data: &CopyStatsData) -> String {
     if data.traders == 0 {
-        return "📊 *Copy Trading Stats*\n\nNo traders followed yet.\nUse `/follow <wallet>` to start.".to_string();
+        return "📊 <b>Copy Trading Stats</b>\n\nNo traders followed yet.\nUse <code>/follow &lt;wallet&gt;</code> to start.".to_string();
     }
 
     let wr = win_rate(data.wins, data.losses);
     let roi_str = if data.starting_bankroll > 0.0 {
-        format!("`{:+.1}%`", data.pnl / data.starting_bankroll * 100.0)
+        format!(
+            "<code>{:+.1}%</code>",
+            data.pnl / data.starting_bankroll * 100.0
+        )
     } else {
         "—".to_string()
     };
 
     let unrealized_line = if data.open > 0 {
         format!(
-            "\n📈 Unrealized: `€{:+.2}` (€{:.2} deployed)",
+            "\n📈 Unrealized: <code>€{:+.2}</code> (€{:.2} deployed)",
             data.unrealized, data.exposure
         )
     } else {
@@ -449,10 +317,10 @@ pub fn format_copy_stats(data: &CopyStatsData) -> String {
     };
 
     let mut msg = format!(
-        "📊 *Copy Trading Stats*\n\n\
+        "📊 <b>Copy Trading Stats</b>\n\n\
          👥 Traders followed: {traders}\n\
-         💰 Bankroll: `€{bankroll:.2}` (started: `€{starting:.2}`)\n\
-         💵 PnL: `€{pnl:+.2}` (ROI {roi})\n\
+         💰 Bankroll: <code>€{bankroll:.2}</code> (started: <code>€{starting:.2}</code>)\n\
+         💵 PnL: <code>€{pnl:+.2}</code> (ROI {roi})\n\
          📋 Record: {wins}W/{losses}L ({wr:.0}%) | {open} open{unrealized}",
         traders = data.traders,
         bankroll = data.total_bankroll,
@@ -468,9 +336,10 @@ pub fn format_copy_stats(data: &CopyStatsData) -> String {
 
     if !data.trader_rows.is_empty() {
         msg.push_str("\n\n━━━━━━━━━━━━━━━━━━");
+        let mut entries = Vec::with_capacity(data.trader_rows.len());
         for t in &data.trader_rows {
             let roi_str = if t.starting_bankroll > 0.0 {
-                format!("`{:+.1}%`", t.pnl / t.starting_bankroll * 100.0)
+                format!("<code>{:+.1}%</code>", t.pnl / t.starting_bankroll * 100.0)
             } else {
                 "—".to_string()
             };
@@ -480,8 +349,8 @@ pub fn format_copy_stats(data: &CopyStatsData) -> String {
                 String::new()
             };
             let name_link = profile_link(&t.name, &t.wallet);
-            msg.push_str(&format!(
-                "\n👤 {name}   `€{bankroll:.2}`   {wins}W/{losses}L   `€{pnl:+.2}` ({roi}){open}",
+            entries.push(format!(
+                "👤 {name}   <code>€{bankroll:.2}</code>   {wins}W/{losses}L   <code>€{pnl:+.2}</code> ({roi}){open}",
                 name = name_link,
                 bankroll = t.bankroll,
                 wins = t.wins,
@@ -491,6 +360,7 @@ pub fn format_copy_stats(data: &CopyStatsData) -> String {
                 open = open_str,
             ));
         }
+        return fit_list(msg, &entries, "\n", TELEGRAM_MAX_CHARS);
     }
 
     msg
@@ -521,18 +391,39 @@ pub struct SubscriberRow {
     pub last_seen: chrono::DateTime<chrono::Utc>,
 }
 
-/// Render the owner-only `/subscribers` list (active first).
-pub fn format_subscribers(rows: &[SubscriberRow]) -> String {
+/// `header` and as many `entries` as fit in `max` visible characters, then
+/// how many are left out.
+fn fit_list(header: String, entries: &[String], sep: &str, max: usize) -> String {
+    const MORE_ROOM: usize = 24;
+    let mut out = header;
+    let mut len = html::visible_len(&out);
+    for (i, e) in entries.iter().enumerate() {
+        let add = html::visible_len(sep) + html::visible_len(e);
+        if len + add + MORE_ROOM > max {
+            out.push_str(&format!("{sep}…and {} more", entries.len() - i));
+            return out;
+        }
+        out.push_str(sep);
+        out.push_str(e);
+        len += add;
+    }
+    out
+}
+
+/// Render the owner-only `/subscribers` list (active first) in at most `max`
+/// visible characters.
+pub fn format_subscribers(rows: &[SubscriberRow], max: usize) -> String {
     if rows.is_empty() {
-        return "👥 *Subscribers*\n\nNo subscribers yet.".to_string();
+        return "👥 <b>Subscribers</b>\n\nNo subscribers yet.".to_string();
     }
     let active = rows.iter().filter(|r| r.active).count();
-    let mut lines = vec![format!(
-        "👥 *Subscribers* ({active} active / {} total)\n",
+    let header = format!(
+        "👥 <b>Subscribers</b> ({active} active / {} total)\n",
         rows.len()
-    )];
+    );
+    let mut lines = Vec::with_capacity(rows.len());
     for r in rows {
-        let name = escape_markdown(
+        let name = html::escape(
             r.username
                 .as_deref()
                 .or(r.first_name.as_deref())
@@ -540,100 +431,51 @@ pub fn format_subscribers(rows: &[SubscriberRow]) -> String {
         );
         let status = if r.active { "" } else { " · inactive" };
         lines.push(format!(
-            "• {name} — `{}` · seen {}{status}",
-            r.chat_id,
+            "• {name} — <code>{}</code> · seen {}{status}",
+            html::escape(&r.chat_id),
             r.last_seen.format("%Y-%m-%d")
         ));
     }
-    lines.join("\n")
+    fit_list(header, &lines, "\n", max)
 }
 
-/// Render the `/traders` message from a slice of rows.
+/// Three-line summary of one trader: Polymarket standing, then our results.
+fn trader_entry(t: &TraderRow) -> String {
+    let rank = t.rank.map(|r| format!(" · #{r}")).unwrap_or_default();
+    let usd = |v: Option<f64>| v.map_or_else(|| "—".to_string(), format_dollars);
+    format!(
+        "👤 {name}{rank}\n\
+         \u{00a0}\u{00a0}Polymarket {all} all time · {month} this month\n\
+         \u{00a0}\u{00a0}With us {wins}W/{losses}L · <b>{pnl}</b> · €{bankroll:.2} · {open} open",
+        name = profile_link(&t.name, &t.wallet),
+        all = usd(t.poly_pnl),
+        month = usd(t.poly_pnl_month),
+        wins = t.wins,
+        losses = t.losses,
+        pnl = money(t.pnl),
+        bankroll = t.bankroll,
+        open = t.open,
+    )
+}
+
+/// Render the followed-traders list.
 pub fn format_traders(traders: &[TraderRow]) -> String {
     if traders.is_empty() {
-        return "👥 *Followed Traders*\n\nNo traders followed yet.\nOwner can use `/follow <wallet>` to add one.".to_string();
+        return "👥 <b>Followed traders</b>\n\nNo traders followed yet.".to_string();
     }
-
-    let mut lines = vec![format!("👥 *Followed Traders* ({})\n", traders.len())];
-    for t in traders {
-        let rank = t
-            .rank
-            .map(|r| format!("#{r}"))
-            .unwrap_or_else(|| "—".into());
-        let poly_pnl = t
-            .poly_pnl
-            .map(|p| format!("${:.0}k", p / 1000.0))
-            .unwrap_or_else(|| "—".into());
-        let poly_pnl_month = t
-            .poly_pnl_month
-            .map(|p| format!("${:.0}k", p / 1000.0))
-            .unwrap_or_else(|| "—".into());
-        lines.push(format!(
-            "👤 {name}\n\
-             \u{00a0}\u{00a0}🔑 `{wallet}`\n\
-             \u{00a0}\u{00a0}🏆 Rank: {rank} | Poly PnL: {poly_pnl} (1M: {poly_pnl_month})\n\
-             \u{00a0}\u{00a0}💰 Bankroll: `€{bankroll:.2}`\n\
-             \u{00a0}\u{00a0}📊 Record: {wins}W/{losses}L ({pnl:+.2}€)\n\
-             \u{00a0}\u{00a0}🔓 Open: {open}",
-            name = profile_link(&t.name, &t.wallet),
-            wallet = t.wallet,
-            bankroll = t.bankroll,
-            wins = t.wins,
-            losses = t.losses,
-            pnl = t.pnl,
-            open = t.open,
-        ));
-    }
-    lines.join("\n")
+    let entries: Vec<String> = traders.iter().map(trader_entry).collect();
+    let header = format!("👥 <b>Followed traders</b> ({})", traders.len());
+    fit_list(header, &entries, "\n\n", TELEGRAM_MAX_CHARS)
 }
 
-/// Data for a copy-trade bet notification.
-pub struct CopyBetNotif<'a> {
-    pub question: &'a str,
-    pub cost: f64,
-    pub shares: f64,
-    /// Price already multiplied by 100 (cents).
-    pub price_cents: f64,
-    /// Edge already multiplied by 100 (percent).
-    pub edge_pct: f64,
-    /// Kelly already multiplied by 100 (percent).
-    pub kelly_pct: f64,
-    pub ml_info: &'a str,
-    pub trader_display: &'a str,
-    pub wins: usize,
-    pub losses: usize,
-    pub trader_pnl: f64,
-    pub bankroll: f64,
-    pub open: usize,
-}
-
-/// Render the copy-trade bet notification message.
-pub fn format_copy_bet(n: &CopyBetNotif) -> String {
-    format!(
-        "👥 *Copy Trade*\n\
-         📋 {question}\n\
-         💸 *Bet: 🟢 YES*\n\
-         💵 Stake: `€{cost:.2}` ({shares:.1} shares @ `{price:.1}¢`)\n\
-         📈 Edge: +{edge:.1}% | Kelly: {kelly:.1}%\n\
-         {ml_info}\n\
-         👤 Trader: `{trader_display}`\n\
-         📊 Trader record: {wins}W/{losses}L ({pnl:+.2}€)\n\
-         💰 Trader bankroll: `€{bankroll:.2}`\n\
-         🔓 Open bets: {open}",
-        question = n.question,
-        cost = n.cost,
-        shares = n.shares,
-        price = n.price_cents,
-        edge = n.edge_pct,
-        kelly = n.kelly_pct,
-        ml_info = n.ml_info,
-        trader_display = n.trader_display,
-        wins = n.wins,
-        losses = n.losses,
-        pnl = n.trader_pnl,
-        bankroll = n.bankroll,
-        open = n.open,
-    )
+/// Render the list of traders we copied before.
+pub fn format_past_traders(traders: &[TraderRow]) -> String {
+    if traders.is_empty() {
+        return "🕓 <b>Previously followed</b>\n\nNobody here.".to_string();
+    }
+    let entries: Vec<String> = traders.iter().map(trader_entry).collect();
+    let header = format!("🕓 <b>Previously followed</b> ({})", traders.len());
+    fit_list(header, &entries, "\n\n", TELEGRAM_MAX_CHARS)
 }
 
 /// One resolved model prediction, for Brier scoring.
@@ -667,7 +509,7 @@ fn skill_pct(model: f64, market: f64) -> f64 {
 /// `/brier` reply: model vs market Brier score, overall and per source.
 pub fn format_brier(rows: &[BrierRow]) -> String {
     if rows.is_empty() {
-        return "🎯 *Model Accuracy*\n\nNo resolved predictions yet.".to_string();
+        return "🎯 <b>Model Accuracy</b>\n\nNo resolved predictions yet.".to_string();
     }
     let (model_brier, market_brier, n) = brier_pair(rows.iter());
     let skill = skill_pct(model_brier, market_brier);
@@ -683,18 +525,18 @@ pub fn format_brier(rows: &[BrierRow]) -> String {
         let icon = if *source == "xgboost" { "🤖" } else { "🧠" };
         let se = if ss > 0.0 { "✅" } else { "❌" };
         source_lines.push_str(&format!(
-            "\n{icon} _{source}_: `{sb:.4}` ({sn}) {se} `{ss:+.1}%`"
+            "\n{icon} <i>{source}</i>: <code>{sb:.4}</code> ({sn}) {se} <code>{ss:+.1}%</code>"
         ));
     }
 
     format!(
-        "🎯 *Model Accuracy*\n\n\
+        "🎯 <b>Model Accuracy</b>\n\n\
          📊 Predictions: {n}\n\
-         🤖 Model Brier: `{model_brier:.4}` (lower = better)\n\
-         📈 Market Brier: `{market_brier:.4}`\n\
-         {skill_emoji} Skill vs market: `{skill:+.1}%`\n\
+         🤖 Model Brier: <code>{model_brier:.4}</code> (lower = better)\n\
+         📈 Market Brier: <code>{market_brier:.4}</code>\n\
+         {skill_emoji} Skill vs market: <code>{skill:+.1}%</code>\n\
          {source_lines}\n\n\
-         _Brier score: 0 = perfect, 0.25 = random_",
+         <i>Brier score: 0 = perfect, 0.25 = random</i>",
     )
 }
 
@@ -710,7 +552,7 @@ pub struct DailyReport {
     pub total_fees: f64,
     pub open_count: i64,
     pub open_exposure: f64,
-    /// `(model brier, predictions, market brier)` when any are resolved.
+    /// <code>(model brier, predictions, market brier)</code> when any are resolved.
     pub brier: Option<(f64, usize, f64)>,
 }
 
@@ -727,13 +569,13 @@ pub fn format_daily_report(d: &DailyReport) -> String {
     };
 
     let mut msg = format!(
-        "\u{1f4ca} *Daily Portfolio Report*\n\n\
-         \u{1f4b0} Bankroll: `\u{20ac}{bankroll:.2}`\n\
-         \u{1f4c8} Starting: `\u{20ac}{starting:.2}`\n\
-         \u{1f4b5} Total PnL: `\u{20ac}{total_pnl:+.2}`\n\
-         \u{1f4c9} Total fees: `\u{20ac}{total_fees:.2}`\n\
-         \u{1f3af} ROI: `{roi:+.1}%`\n\n\
-         \u{1f4cb} *Stats:*\n\
+        "\u{1f4ca} <b>Daily Portfolio Report</b>\n\n\
+         \u{1f4b0} Bankroll: <code>\u{20ac}{bankroll:.2}</code>\n\
+         \u{1f4c8} Starting: <code>\u{20ac}{starting:.2}</code>\n\
+         \u{1f4b5} Total PnL: <code>\u{20ac}{total_pnl:+.2}</code>\n\
+         \u{1f4c9} Total fees: <code>\u{20ac}{total_fees:.2}</code>\n\
+         \u{1f3af} ROI: <code>{roi:+.1}%</code>\n\n\
+         \u{1f4cb} <b>Stats:</b>\n\
          Total bets: {total}\n\
          Resolved: {resolved_count} (\u{2705} {wins}W / \u{274c} {losses}L)\n\
          Win rate: {win_rate:.0}%\n\
@@ -753,9 +595,9 @@ pub fn format_daily_report(d: &DailyReport) -> String {
     if let Some((brier, n_preds, market_brier)) = d.brier {
         let skill = skill_pct(brier, market_brier);
         msg.push_str(&format!(
-            "\n\u{1f3af} *Model accuracy ({n_preds} predictions):*\n\
-             Brier score: `{brier:.4}` (market: `{market_brier:.4}`)\n\
-             Skill vs market: `{skill:+.1}%`\n",
+            "\n\u{1f3af} <b>Model accuracy ({n_preds} predictions):</b>\n\
+             Brier score: <code>{brier:.4}</code> (market: <code>{market_brier:.4}</code>)\n\
+             Skill vs market: <code>{skill:+.1}%</code>\n",
         ));
     }
     msg
@@ -764,11 +606,27 @@ pub fn format_daily_report(d: &DailyReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::portfolio::BetSide;
     use chrono::Utc;
 
     #[test]
+    fn long_trader_lists_fit_and_say_what_is_left_out() {
+        let row = |_| make_trader_row("a fairly long trader name", 520.0, 400.0, 9, 3, 85.2, 2);
+        let twenty: Vec<TraderRow> = (0..20).map(row).collect();
+        assert_eq!(format_traders(&twenty).matches("With us").count(), 20);
+        let many: Vec<TraderRow> = (0..200).map(row).collect();
+        let out = format_traders(&many);
+        assert!(html::visible_len(&out) <= TELEGRAM_MAX_CHARS);
+        let shown = out.matches("With us").count();
+        assert!(
+            out.ends_with(&format!("…and {} more", 200 - shown)),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn test_format_subscribers_empty_and_counts() {
-        assert!(format_subscribers(&[]).contains("No subscribers"));
+        assert!(format_subscribers(&[], 4096).contains("No subscribers"));
         let rows = vec![
             SubscriberRow {
                 chat_id: "111".into(),
@@ -785,9 +643,9 @@ mod tests {
                 last_seen: Utc::now(),
             },
         ];
-        let out = format_subscribers(&rows);
+        let out = format_subscribers(&rows, 4096);
         assert!(out.contains("1 active / 2 total"));
-        assert!(out.contains("alice") && out.contains("`111`"));
+        assert!(out.contains("alice") && out.contains("<code>111</code>"));
         assert!(out.contains("Bob") && out.contains("inactive"));
     }
 
@@ -808,6 +666,14 @@ mod tests {
             open: 2,
         };
         assert!((row.starting_bankroll - 400.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn auto_generated_names_are_dropped() {
+        let auto = "0xEaab5847277E54bAC3b3c63d4306F08208Fdb786-1795660926723";
+        assert_eq!(chosen_name(auto.into()), None);
+        assert_eq!(chosen_name(" ".into()), None);
+        assert_eq!(chosen_name("0xAlice".into()), Some("0xAlice".into()));
     }
 
     #[test]
@@ -878,12 +744,6 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_views() {
-        assert_eq!(format_open_bets(&[], false), "📭 No open bets");
-        assert_eq!(format_open_bets(&[], true), "📭 No open bets");
-    }
-
-    #[test]
     fn test_truncate_short() {
         assert_eq!(truncate("hello", 10), "hello");
     }
@@ -909,7 +769,6 @@ mod tests {
         let view = OpenBetView {
             bet: &bet,
             current_yes_price: Some(0.6),
-            poly_url: None,
         };
         // 20 shares * 0.6 - 10.0 = 2.0
         assert!((view.unrealized().unwrap() - 2.0).abs() < 0.001);
@@ -921,7 +780,6 @@ mod tests {
         let view = OpenBetView {
             bet: &bet,
             current_yes_price: Some(0.4),
-            poly_url: None,
         };
         // NO side price = 1 - 0.4 = 0.6, value = 20 * 0.6 - 10 = 2.0
         assert!((view.unrealized().unwrap() - 2.0).abs() < 0.001);
@@ -933,84 +791,8 @@ mod tests {
         let view = OpenBetView {
             bet: &bet,
             current_yes_price: None,
-            poly_url: None,
         };
         assert!(view.unrealized().is_none());
-    }
-
-    #[test]
-    fn test_compact_format_contains_arrow() {
-        let bet = make_bet("Will it rain?", BetSide::Yes, 5.0, 10.0, 0.5);
-        let view = OpenBetView {
-            bet: &bet,
-            current_yes_price: Some(0.6),
-            poly_url: None,
-        };
-        let output = format_open_bets(&[view], true);
-        assert!(output.contains("📈")); // price up
-        assert!(output.contains("Will it rain?"));
-        assert!(output.contains("🔓 *Open Bets* (1)"));
-    }
-
-    #[test]
-    fn test_full_format_contains_link() {
-        let bet = make_bet("Will it rain?", BetSide::Yes, 5.0, 10.0, 0.5);
-        let view = OpenBetView {
-            bet: &bet,
-            current_yes_price: Some(0.6),
-            poly_url: Some("https://polymarket.com/event/rain".to_string()),
-        };
-        let output = format_open_bets(&[view], false);
-        assert!(output.contains("[Will it rain?](https://polymarket.com/event/rain)"));
-        assert!(output.contains("🤖")); // xgboost source
-        assert!(output.contains("🔥")); // aggressive strategy
-    }
-
-    #[test]
-    fn test_full_format_no_link_when_empty_url() {
-        let bet = make_bet("Will it rain?", BetSide::Yes, 5.0, 10.0, 0.5);
-        let view = OpenBetView {
-            bet: &bet,
-            current_yes_price: Some(0.6),
-            poly_url: None,
-        };
-        let output = format_open_bets(&[view], false);
-        assert!(output.contains("📋 Will it rain?"));
-        assert!(!output.contains("]("));
-    }
-
-    #[test]
-    fn test_question_special_chars_stripped() {
-        let bet = make_bet("Will [Trump] win (2026)?", BetSide::Yes, 5.0, 10.0, 0.5);
-        let view = OpenBetView {
-            bet: &bet,
-            current_yes_price: Some(0.6),
-            poly_url: Some("https://example.com".to_string()),
-        };
-        let output = format_open_bets(&[view], false);
-        // Brackets and parens stripped from question in link text
-        assert!(output.contains("[Will Trump win 2026?]"));
-    }
-
-    #[test]
-    fn test_multiple_bets_totals() {
-        let bet1 = make_bet("Bet A", BetSide::Yes, 10.0, 20.0, 0.5);
-        let bet2 = make_bet("Bet B", BetSide::No, 15.0, 30.0, 0.5);
-        let views = vec![
-            OpenBetView {
-                bet: &bet1,
-                current_yes_price: Some(0.6),
-                poly_url: None,
-            },
-            OpenBetView {
-                bet: &bet2,
-                current_yes_price: Some(0.4),
-                poly_url: None,
-            },
-        ];
-        let output = format_open_bets(&views, true);
-        assert!(output.contains("(2)"));
-        assert!(output.contains("€25.00")); // total cost
     }
 
     fn make_stats(starting: f64, ml_bankroll: f64, total_pnl: f64) -> StatsData {
@@ -1185,33 +967,50 @@ mod tests {
     #[test]
     fn test_profile_link_basic() {
         let link = profile_link("alice", "0xabc123");
-        assert_eq!(link, "[alice](https://polymarket.com/profile/0xabc123)");
-    }
-
-    #[test]
-    fn test_profile_link_strips_markdown_chars() {
-        // Markdown-significant chars removed, not escaped.
-        let link = profile_link("a[b](c)_d*e`f", "0xw");
-        assert_eq!(link, "[abcdef](https://polymarket.com/profile/0xw)");
-    }
-
-    #[test]
-    fn test_profile_link_empty_name_falls_back_to_wallet() {
-        // Empty username must not yield empty link text.
-        let link = profile_link("", "0xabcdef1234567890");
         assert_eq!(
             link,
-            "[0xabcdef](https://polymarket.com/profile/0xabcdef1234567890)"
+            "<a href=\"https://polymarket.com/profile/0xabc123\">alice</a>"
         );
     }
 
     #[test]
-    fn test_profile_link_name_all_special_falls_back() {
-        // All-strippable name also falls back.
-        let link = profile_link("*_`*", "0xdeadbeef");
-        assert_eq!(
-            link,
-            "[0xdeadbe](https://polymarket.com/profile/0xdeadbeef)"
+    fn test_profile_link_escapes_name() {
+        let link = profile_link("a_b<c>", "0x1234567890");
+        assert!(link.contains(">a_b&lt;c&gt;</a>"), "{link}");
+        assert!(
+            link.contains("href=\"https://polymarket.com/profile/0x1234567890\""),
+            "{link}"
+        );
+    }
+
+    #[test]
+    fn test_profile_link_empty_name_falls_back_to_wallet() {
+        let link = profile_link("", "0xabcdef12345");
+        assert!(link.contains(">0xabcdef</a>"), "{link}");
+    }
+
+    #[test]
+    fn test_format_traders_escapes_name_and_has_no_markdown() {
+        let rows = vec![make_trader_row("x<y", 520.0, 400.0, 9, 3, 85.2, 2)];
+        let output = format_traders(&rows);
+        assert!(output.contains("x&lt;y"), "{output}");
+        assert!(!output.contains('*'), "{output}");
+    }
+
+    #[test]
+    fn traders_list_shows_polymarket_standing_and_our_record() {
+        let mut r = make_trader_row("alice", 520.0, 400.0, 9, 3, 85.2, 2);
+        r.rank = Some(12);
+        r.poly_pnl = Some(884_000.0);
+        let out = format_traders(&[r]);
+        assert!(out.contains("</a> · #12"), "{out}");
+        assert!(
+            out.contains("Polymarket $884K all time · — this month"),
+            "{out}"
+        );
+        assert!(
+            out.contains("With us 9W/3L · <b>+€85.20</b> · €520.00 · 2 open"),
+            "{out}"
         );
     }
 
@@ -1220,12 +1019,12 @@ mod tests {
         let rows = vec![make_trader_row("alice", 520.0, 400.0, 9, 3, 85.2, 2)];
         let output = format_traders(&rows);
         assert!(
-            output.contains("[alice](https://polymarket.com/profile/0xalicewallet)"),
+            output.contains("<a href=\"https://polymarket.com/profile/0xalicewallet\">alice</a>"),
             "trader name must be a profile link:\n{output}"
         );
         assert!(
-            !output.contains("👤 *alice*"),
-            "name must no longer be rendered as bold plain text"
+            !output.contains("<b>alice</b>"),
+            "name must not be rendered as bold plain text"
         );
     }
 
@@ -1235,7 +1034,7 @@ mod tests {
         let data = make_copy_stats_data(rows);
         let output = format_copy_stats(&data);
         assert!(
-            output.contains("[bob](https://polymarket.com/profile/0xbobwallet)"),
+            output.contains("<a href=\"https://polymarket.com/profile/0xbobwallet\">bob</a>"),
             "trader name must be a profile link:\n{output}"
         );
     }
@@ -1255,7 +1054,7 @@ mod tests {
     fn brier_empty() {
         assert_eq!(
             format_brier(&[]),
-            "🎯 *Model Accuracy*\n\nNo resolved predictions yet."
+            "🎯 <b>Model Accuracy</b>\n\nNo resolved predictions yet."
         );
     }
 
@@ -1270,14 +1069,14 @@ mod tests {
         let out = format_brier(&rows);
         assert_eq!(
             out,
-            "🎯 *Model Accuracy*\n\n\
+            "🎯 <b>Model Accuracy</b>\n\n\
              📊 Predictions: 3\n\
-             🤖 Model Brier: `0.1633` (lower = better)\n\
-             📈 Market Brier: `0.2200`\n\
-             ✅ Skill vs market: `+25.8%`\n\
-             \n🤖 _xgboost_: `0.0650` (2) ✅ `+68.3%`\
-             \n🧠 _llm_consensus_: `0.3600` (1) ❌ `-44.0%`\n\n\
-             _Brier score: 0 = perfect, 0.25 = random_"
+             🤖 Model Brier: <code>0.1633</code> (lower = better)\n\
+             📈 Market Brier: <code>0.2200</code>\n\
+             ✅ Skill vs market: <code>+25.8%</code>\n\
+             \n🤖 <i>xgboost</i>: <code>0.0650</code> (2) ✅ <code>+68.3%</code>\
+             \n🧠 <i>llm_consensus</i>: <code>0.3600</code> (1) ❌ <code>-44.0%</code>\n\n\
+             <i>Brier score: 0 = perfect, 0.25 = random</i>"
         );
     }
 
@@ -1298,13 +1097,13 @@ mod tests {
         };
         assert_eq!(
             format_daily_report(&d),
-            "📊 *Daily Portfolio Report*\n\n\
-             💰 Bankroll: `€1100.00`\n\
-             📈 Starting: `€1000.00`\n\
-             💵 Total PnL: `€+100.00`\n\
-             📉 Total fees: `€4.50`\n\
-             🎯 ROI: `+10.0%`\n\n\
-             📋 *Stats:*\n\
+            "📊 <b>Daily Portfolio Report</b>\n\n\
+             💰 Bankroll: <code>€1100.00</code>\n\
+             📈 Starting: <code>€1000.00</code>\n\
+             💵 Total PnL: <code>€+100.00</code>\n\
+             📉 Total fees: <code>€4.50</code>\n\
+             🎯 ROI: <code>+10.0%</code>\n\n\
+             📋 <b>Stats:</b>\n\
              Total bets: 10\n\
              Resolved: 8 (✅ 5W / ❌ 3L)\n\
              Win rate: 62%\n\
@@ -1328,12 +1127,12 @@ mod tests {
             brier: Some((0.2, 12, 0.25)),
         };
         let out = format_daily_report(&d);
-        assert!(out.contains("ROI: `+0.0%`"));
+        assert!(out.contains("ROI: <code>+0.0%</code>"));
         assert!(out.contains("Win rate: 0%"));
         assert!(out.ends_with(
-            "\n🎯 *Model accuracy (12 predictions):*\n\
-             Brier score: `0.2000` (market: `0.2500`)\n\
-             Skill vs market: `+20.0%`\n"
+            "\n🎯 <b>Model accuracy (12 predictions):</b>\n\
+             Brier score: <code>0.2000</code> (market: <code>0.2500</code>)\n\
+             Skill vs market: <code>+20.0%</code>\n"
         ));
     }
 }

@@ -63,6 +63,8 @@ fn bet(strategy: &str, market: &str, copy: bool) -> NewBet {
             wallet: "0xa".to_string(),
             price: 0.4,
             size_usd: 50.0,
+            rank: None,
+            pnl: None,
         }),
         category: None,
     }
@@ -108,11 +110,27 @@ async fn reports_render_from_live_queries() {
     let p = fresh_portfolio().await;
     assert_eq!(
         p.brier_summary().await.unwrap(),
-        "🎯 *Model Accuracy*\n\nNo resolved predictions yet."
+        "🎯 <b>Model Accuracy</b>\n\nNo resolved predictions yet."
     );
     p.place_bet(&bet("balanced", "m3", false)).await.unwrap();
     let daily = p.daily_summary().await.unwrap();
-    assert!(daily.starts_with("📊 *Daily Portfolio Report*"), "{daily}");
+    assert!(
+        daily.starts_with("📊 <b>Daily Portfolio Report</b>"),
+        "{daily}"
+    );
     assert!(daily.contains("Total bets: 1\n"), "{daily}");
     assert!(daily.contains("Open: 1 (€10.00 exposed)"), "{daily}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn unfollow_ignores_wallet_case_and_reports_whether_it_did_anything() {
+    let p = fresh_portfolio().await;
+    let stored = "0xAbCdEf7890abcdef1234567890abcdef12345678";
+    p.add_followed_trader(stored, Some("bob"), "manual", None, None, None)
+        .await
+        .unwrap();
+    assert!(p.deactivate_trader(&stored.to_lowercase()).await.unwrap());
+    assert!(p.get_active_traders().await.unwrap().is_empty());
+    assert!(!p.deactivate_trader(stored).await.unwrap());
 }

@@ -1,5 +1,5 @@
 //! Process plumbing shared by both bots: startup, shutdown, periodic loops,
-//! the Telegram command loop and subscriber broadcasts.
+//! the Telegram update loop and subscriber broadcasts.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -10,11 +10,15 @@ use sqlx::PgPool;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::storage::connect::connect_or_alert;
-use crate::storage::postgres::PgPortfolio;
+use crate::storage::portfolio::Bet;
+use crate::storage::postgres::{PgPortfolio, ResolvedBet};
+use crate::telegram::keyboard::Button;
 use crate::telegram::notifier::TelegramNotifier;
+use crate::telegram::screen::{Screen, Viewer};
+use crate::telegram::update::Update;
+use crate::telegram::{delivery, html};
 
-/// How often the command loop polls Telegram for updates.
-const COMMAND_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const PROFILE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Install the TLS provider, the tracing subscriber (default level from
 /// `log_directive`, e.g. `"trading_bot=info"`, overridable via `RUST_LOG`)
@@ -97,88 +101,125 @@ where
     tokio::time::sleep(period).await;
 }
 
-/// One Telegram command, as polled from the bot API.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IncomingCommand {
-    pub chat_id: String,
-    /// Command name without the slash, e.g. `"stats"`.
-    pub cmd: String,
-    pub username: Option<String>,
-    pub first_name: Option<String>,
-    /// The whole message text, including arguments.
-    pub full_text: String,
+/// What Telegram shows about a bot: its command menu and descriptions.
+pub struct BotProfile<'a> {
+    /// `(command, description)` pairs everyone sees.
+    pub commands: &'a [(&'a str, &'a str)],
+    /// Extra commands listed only in the owner's chat.
+    pub owner_commands: &'a [(&'a str, &'a str)],
+    pub description: &'a str,
+    pub short_description: &'a str,
 }
 
-impl From<(String, String, Option<String>, Option<String>, String)> for IncomingCommand {
-    fn from(t: (String, String, Option<String>, Option<String>, String)) -> Self {
-        Self {
-            chat_id: t.0,
-            cmd: t.1,
-            username: t.2,
-            first_name: t.3,
-            full_text: t.4,
+/// Publish `profile` to Telegram. A failure or timeout is logged: the bot
+/// works without it.
+pub async fn publish_profile(notifier: &TelegramNotifier, profile: &BotProfile<'_>) {
+    let commands = notifier.set_commands(profile.commands, profile.owner_commands);
+    let descriptions = notifier.set_descriptions(profile.description, profile.short_description);
+    for (what, result) in [
+        (
+            "commands",
+            tokio::time::timeout(PROFILE_TIMEOUT, commands).await,
+        ),
+        (
+            "descriptions",
+            tokio::time::timeout(PROFILE_TIMEOUT, descriptions).await,
+        ),
+    ] {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(err = format!("{e:#}"), "Setting bot {what} failed"),
+            Err(_) => tracing::warn!("Setting bot {what} timed out"),
         }
     }
 }
 
 /// Owner notification sent when a chat talks to the bot for the first time.
-pub fn new_user_message(c: &IncomingCommand) -> String {
-    let uname = c.username.as_deref().unwrap_or("—");
-    let fname = c.first_name.as_deref().unwrap_or("—");
+pub fn new_user_message(chat_id: &str, username: Option<&str>, first_name: Option<&str>) -> String {
     format!(
-        "🆕 *New user joined*\n\n\
-         👤 {fname} (@{uname})\n\
-         🆔 `{chat_id}`",
-        chat_id = c.chat_id
+        "🆕 <b>New user joined</b>\n\n\
+         👤 {} (@{})\n\
+         🆔 <code>{chat_id}</code>",
+        html::escape(first_name.unwrap_or("—")),
+        html::escape(username.unwrap_or("—")),
     )
 }
 
-/// Poll Telegram forever. For every command: record the user (telling the
-/// owner about a brand-new one), ask `handle` for the reply, and send it.
-pub async fn run_command_loop<H, Fut>(
-    notifier: &TelegramNotifier,
-    portfolio: &PgPortfolio,
-    mut handle: H,
+/// Record who sent a command, telling the owner about a brand-new user.
+async fn record_user(notifier: &TelegramNotifier, portfolio: &PgPortfolio, update: &Update) {
+    let Update::Command {
+        chat_id,
+        cmd,
+        username,
+        first_name,
+        ..
+    } = update
+    else {
+        return;
+    };
+    tracing::info!(cmd, chat_id, "Handling Telegram command");
+    let (username, first_name) = (username.as_deref(), first_name.as_deref());
+    match portfolio
+        .upsert_telegram_user(notifier.bot_kind(), chat_id, username, first_name)
+        .await
+    {
+        Ok(true) => {
+            let _ = notifier
+                .send(&new_user_message(chat_id, username, first_name))
+                .await;
+        }
+        Ok(false) => {}
+        Err(e) => tracing::warn!(err = format!("{e:#}"), "Failed to upsert telegram user"),
+    }
+}
+
+/// Long-poll Telegram forever, running `handle` for each update in its own
+/// task so a slow reply never delays another chat.
+pub async fn run_update_loop<H, Fut>(
+    notifier: Arc<TelegramNotifier>,
+    portfolio: Arc<PgPortfolio>,
+    handle: H,
 ) -> !
 where
-    H: FnMut(IncomingCommand) -> Fut,
-    Fut: Future<Output = String>,
+    H: Fn(Update) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
 {
     loop {
-        for raw in notifier.poll_commands().await {
-            let c = IncomingCommand::from(raw);
-            match portfolio
-                .upsert_telegram_user(
-                    notifier.bot_kind(),
-                    &c.chat_id,
-                    c.username.as_deref(),
-                    c.first_name.as_deref(),
-                )
-                .await
-            {
-                Ok(true) => {
-                    let _ = notifier.send(&new_user_message(&c)).await;
-                }
-                Ok(false) => {}
-                Err(e) => tracing::warn!(err = format!("{e:#}"), "Failed to upsert telegram user"),
-            }
+        for update in notifier.poll_updates().await {
+            let (n, p) = (Arc::clone(&notifier), Arc::clone(&portfolio));
+            let seen = update.clone();
+            let handled = handle(update);
+            tokio::spawn(async move {
+                record_user(&n, &p, &seen).await;
+                handled.await;
+            });
+        }
+    }
+}
 
-            tracing::info!(
-                cmd = c.cmd.as_str(),
-                chat_id = c.chat_id,
-                "Handling Telegram command"
-            );
-            let chat_id = c.chat_id.clone();
-            let reply = handle(c).await;
-            if let Err(e) = notifier.send_to(&chat_id, &reply).await {
-                tracing::warn!(
-                    err = format!("{e:#}"),
-                    chat_id = chat_id,
-                    "Failed to reply to command"
-                );
+/// Send a rendered screen to a chat, or a short apology when rendering failed.
+pub async fn reply_screen(notifier: &TelegramNotifier, chat_id: &str, screen: Result<Screen>) {
+    match screen {
+        Ok(screen) => {
+            if let Err(e) = notifier.send_card(chat_id, &screen, None).await {
+                tracing::warn!(err = %e, chat_id, "Failed to send command card");
             }
         }
-        tokio::time::sleep(COMMAND_POLL_INTERVAL).await;
+        Err(e) => {
+            tracing::warn!(err = format!("{e:#}"), "Failed to render command screen");
+            reply_text(notifier, chat_id, "⚠️ Something went wrong").await;
+        }
+    }
+}
+
+/// Send a text reply to a chat; a failure is logged.
+pub async fn reply_text(notifier: &TelegramNotifier, chat_id: &str, text: &str) {
+    if let Err(e) = notifier.send_to(chat_id, text).await {
+        tracing::warn!(
+            err = format!("{e:#}"),
+            chat_id,
+            "Failed to reply to command"
+        );
     }
 }
 
@@ -210,28 +251,76 @@ impl Broadcaster {
         }
     }
 
-    async fn subscribers(&self) -> Vec<(String, Option<String>)> {
-        self.portfolio
-            .telegram_subscribers(self.notifier.bot_kind())
-            .await
-            .unwrap_or_default()
-    }
-
-    /// Send `message` to the owner and all active subscribers.
-    pub async fn broadcast(&self, message: &str) {
-        let subs = self.subscribers().await;
-        let resp = self.notifier.broadcast(&subs, message).await;
-        if !resp.failed.is_empty() {
-            // Non-blocking; if the worker is gone the ids are simply
-            // re-detected on the next broadcast.
-            let _ = self.fail_tx.send(resp.failed);
+    /// Queue unreachable chats for the prune worker. Non-blocking: if the
+    /// worker is gone, the next broadcast detects them again.
+    fn prune(&self, failed: Vec<String>) {
+        if !failed.is_empty() {
+            let _ = self.fail_tx.send(failed);
         }
     }
 
-    /// Send a GIF to the owner and all active subscribers.
-    pub async fn broadcast_animation(&self, gif_url: &str) {
-        let subs = self.subscribers().await;
-        self.notifier.broadcast_animation(&subs, gif_url).await;
+    /// Send the owner and all active subscribers the screen `render` makes for them.
+    pub async fn broadcast_card(&self, render: impl Fn(&Viewer) -> Screen) {
+        let subs = self
+            .portfolio
+            .telegram_subscribers(self.notifier.bot_kind())
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(err = format!("{e:#}"), "Failed to load subscribers");
+                Vec::new()
+            });
+        let resp = self.notifier.broadcast_card(&subs, render).await;
+        self.prune(resp.failed);
+    }
+
+    /// Announce a new bet; see [`delivery::broadcast_bet_alert`].
+    pub async fn bet_alert(
+        &self,
+        bet_id: i32,
+        kind: &str,
+        max_signals: Option<usize>,
+        extra: impl Fn(&Bet, &Viewer) -> Option<Vec<Button>>,
+    ) {
+        match delivery::broadcast_bet_alert(
+            &self.notifier,
+            &self.portfolio,
+            bet_id,
+            kind,
+            max_signals,
+            extra,
+        )
+        .await
+        {
+            Ok(failed) => self.prune(failed),
+            Err(e) => tracing::warn!(
+                err = format!("{e:#}"),
+                bet_id,
+                kind,
+                "Bet alert delivery failed"
+            ),
+        }
+    }
+
+    /// Announce a closed bet; see [`delivery::deliver_close`].
+    pub async fn close(
+        &self,
+        kind: &str,
+        r: &ResolvedBet,
+        exit_price: Option<f64>,
+        extra: Option<&str>,
+        gif: Option<&str>,
+    ) {
+        let failed = delivery::deliver_close(
+            &self.notifier,
+            &self.portfolio,
+            kind,
+            r,
+            exit_price,
+            extra,
+            gif,
+        )
+        .await;
+        self.prune(failed);
     }
 
     /// Send only to the owner — operational noise subscribers don't need.

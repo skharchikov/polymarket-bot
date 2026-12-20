@@ -1,3 +1,6 @@
+use super::html;
+use super::screen::{Screen, Viewer};
+use super::update::{Update, orphan_callback_ids, parse_updates};
 use anyhow::{Context, Result};
 use reqwest::Client;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -23,11 +26,24 @@ impl std::fmt::Display for SendError {
 impl std::error::Error for SendError {}
 
 /// Classify a Telegram sendMessage failure. `error_code` is Telegram's numeric
-/// code (None for a transport/network error). 400 (chat not found) and 403
-/// (bot blocked / user deactivated) mean the chat is permanently unreachable.
+/// code (None for a transport/network error). Permanent (chat unreachable,
+/// prune it) is any 403, or a 400 whose description says the chat/user is
+/// gone. Every other 400 (bad markup, invalid button data, ...) is our own
+/// bug and must never prune subscribers.
 pub fn classify_telegram_error(error_code: Option<i64>, body: &str) -> SendError {
+    const GONE: [&str; 5] = [
+        "chat not found",
+        "user is deactivated",
+        "bot was blocked",
+        "chat_id is empty",
+        "peer_id_invalid",
+    ];
+    let lower = body.to_lowercase();
     match error_code {
-        Some(400) | Some(403) => SendError::Permanent(body.to_string()),
+        Some(403) => SendError::Permanent(body.to_string()),
+        Some(400) if GONE.iter().any(|g| lower.contains(g)) => {
+            SendError::Permanent(body.to_string())
+        }
         _ => SendError::Transient(body.to_string()),
     }
 }
@@ -49,12 +65,68 @@ impl BotKind {
     }
 }
 
-/// Result of a broadcast: chats we reached, and chats that permanently failed
-/// (to be deactivated by the prune worker). Transient failures are omitted.
+/// Disclaimer for messages about bets (HTML).
+const FOOTER: &str = "\n\n<i>This is not financial advice. Do your own research.</i>";
+
+/// Result of a card broadcast: `(chat_id, message_id)` delivered, and chats
+/// that permanently failed (to be pruned). Transient failures are omitted.
 #[derive(Debug, Default)]
-pub struct BroadcastResponse {
-    pub sent: Vec<String>,
+pub struct CardBroadcast {
+    pub delivered: Vec<(String, i64)>,
     pub failed: Vec<String>,
+}
+
+/// Telegram's message limit, counted without markup.
+pub const TELEGRAM_MAX_CHARS: usize = 4096;
+
+/// True when a Telegram error body says the edit changed nothing.
+pub(crate) fn is_not_modified(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v["description"]
+                .as_str()
+                .map(|d| d.contains("message is not modified"))
+        })
+        .unwrap_or_else(|| body.contains("message is not modified"))
+}
+
+/// Card text with its optional footer, truncated (with a trailing `…`) to
+/// Telegram's limit.
+pub(crate) fn card_text(text: &str, footer: bool) -> String {
+    let footer = if footer { FOOTER } else { "" };
+    let budget = TELEGRAM_MAX_CHARS - html::visible_len(footer);
+    if html::visible_len(text) <= budget {
+        return format!("{text}{footer}");
+    }
+    format!("{}…{footer}", html::truncate_visible(text, budget - 1))
+}
+
+fn card_body(chat_id: &str, screen: &Screen) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "chat_id": chat_id,
+        "text": card_text(&screen.text, screen.footer),
+        "parse_mode": "HTML",
+        "link_preview_options": {"is_disabled": true},
+    });
+    if !screen.keyboard.is_empty() {
+        body["reply_markup"] = screen.keyboard.to_reply_markup();
+    }
+    body
+}
+
+/// Drop the request URL from a network error: it contains the bot token.
+fn redact(e: reqwest::Error) -> reqwest::Error {
+    e.without_url()
+}
+
+/// Telegram refuses an edit that changes nothing; the card is already right.
+fn unchanged_is_ok<T>(r: std::result::Result<T, SendError>) -> std::result::Result<(), SendError> {
+    match r {
+        Ok(_) => Ok(()),
+        Err(SendError::Permanent(b) | SendError::Transient(b)) if is_not_modified(&b) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Telegram sendMessage request body.
@@ -91,6 +163,11 @@ impl TelegramNotifier {
         self.bot_kind.as_str()
     }
 
+    /// The owner's chat id.
+    pub fn owner_chat_id(&self) -> &str {
+        &self.chat_id
+    }
+
     /// Check if a chat_id belongs to the bot owner.
     pub fn is_owner(&self, chat_id: &str) -> bool {
         chat_id == self.chat_id
@@ -100,119 +177,132 @@ impl TelegramNotifier {
         self.send_to(&self.chat_id, message).await
     }
 
-    /// Send to owner + all subscribers. Pure send: reports which chats succeeded
-    /// and which PERMANENTLY failed (blocked / chat not found). It does NOT touch
-    /// the DB — the caller routes `failed` to the prune worker. Transient failures
-    /// (rate-limit / server error) are kept (not reported as failed) and retried
-    /// on the next broadcast.
-    pub async fn broadcast(
+    /// POST a JSON body to a Bot API method; returns the parsed JSON on success.
+    async fn post_card(
+        &self,
+        method: &str,
+        body: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, SendError> {
+        let url = format!("https://api.telegram.org/bot{}/{method}", self.bot_token);
+        let resp = self
+            .client
+            .post(&url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| SendError::Transient(redact(e).to_string()))?;
+        let ok = resp.status().is_success();
+        let text = resp.text().await.unwrap_or_default();
+        if !ok {
+            let code = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v["error_code"].as_i64());
+            return Err(classify_telegram_error(code, &text));
+        }
+        serde_json::from_str(&text).map_err(|e| SendError::Transient(format!("bad JSON: {e}")))
+    }
+
+    /// Send one card (HTML text + footer + optional keyboard); returns its message_id.
+    pub async fn send_card(
+        &self,
+        chat_id: &str,
+        screen: &Screen,
+        reply_to: Option<i64>,
+    ) -> std::result::Result<i64, SendError> {
+        let mut body = card_body(chat_id, screen);
+        if let Some(id) = reply_to {
+            body["reply_parameters"] =
+                serde_json::json!({"message_id": id, "allow_sending_without_reply": true});
+        }
+        let json = self.post_card("sendMessage", &body).await?;
+        json["result"]["message_id"]
+            .as_i64()
+            .ok_or_else(|| SendError::Transient(format!("missing message_id in response: {json}")))
+    }
+
+    /// Ask a question that opens the reply box with `placeholder` in it.
+    pub async fn send_prompt(
+        &self,
+        chat_id: &str,
+        text: &str,
+        placeholder: &str,
+    ) -> std::result::Result<(), SendError> {
+        let body = serde_json::json!({
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "reply_markup": {"force_reply": true, "input_field_placeholder": placeholder},
+        });
+        self.post_card("sendMessage", &body).await.map(|_| ())
+    }
+
+    /// Edit a card in place. "message is not modified" counts as success.
+    pub async fn edit_card(
+        &self,
+        chat_id: &str,
+        message_id: i64,
+        screen: &Screen,
+    ) -> std::result::Result<(), SendError> {
+        let mut body = card_body(chat_id, screen);
+        body["message_id"] = serde_json::json!(message_id);
+        unchanged_is_ok(self.post_card("editMessageText", &body).await)
+    }
+
+    /// Send a per-viewer card to the owner first, then each subscriber (skipping
+    /// the owner chat), paced at 40 ms between sends.
+    pub async fn broadcast_card(
         &self,
         subscribers: &[(String, Option<String>)],
-        message: &str,
-    ) -> BroadcastResponse {
-        let _ = self.send(message).await; // owner
-        let mut resp = BroadcastResponse::default();
+        render: impl Fn(&Viewer) -> Screen,
+    ) -> CardBroadcast {
+        let mut resp = CardBroadcast::default();
+        let owner = Viewer {
+            chat_id: self.chat_id.clone(),
+            is_owner: true,
+        };
+        match self.send_card(&self.chat_id, &render(&owner), None).await {
+            Ok(mid) => resp.delivered.push((self.chat_id.clone(), mid)),
+            Err(e) => tracing::warn!(err = %e, "Owner card send failed"),
+        }
         for (id, username) in subscribers {
             if id == &self.chat_id {
                 continue;
             }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
             let label = username.as_deref().unwrap_or("unknown");
-            match self.send_to_classified(id, message).await {
-                Ok(()) => resp.sent.push(id.clone()),
+            let viewer = Viewer {
+                chat_id: id.clone(),
+                is_owner: false,
+            };
+            match self.send_card(id, &render(&viewer), None).await {
+                Ok(mid) => resp.delivered.push((id.clone(), mid)),
                 Err(SendError::Permanent(body)) => {
                     tracing::debug!(chat_id = %id, username = label, body = %body, "Permanent Telegram failure");
                     resp.failed.push(id.clone());
                 }
                 Err(SendError::Transient(body)) => {
-                    tracing::warn!(chat_id = %id, username = label, err = %body, "Transient send failure (kept)");
+                    tracing::warn!(chat_id = %id, username = label, err = %body, "Transient card send failure (kept)");
                 }
             }
         }
         resp
     }
 
-    /// Send to one chat, returning a typed error that says whether the failure
-    /// is permanent (prune the chat) or transient (keep it).
-    async fn send_to_classified(
-        &self,
-        chat_id: &str,
-        message: &str,
-    ) -> std::result::Result<(), SendError> {
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
-        let disclaimer = "_This is not financial advice. Do your own research._";
-        let footer = format!("\n\n{disclaimer}");
-        let chunks = split_message(message, 4096 - footer.len());
-
-        for (i, chunk) in chunks.iter().enumerate() {
-            let text = if i == chunks.len() - 1 {
-                format!("{chunk}{footer}")
-            } else {
-                chunk.to_string()
-            };
-            let resp = match self
-                .client
-                .post(&url)
-                .json(&SendMessagePayload {
-                    chat_id,
-                    text: &text,
-                    parse_mode: "Markdown",
-                    disable_web_page_preview: true,
-                })
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => return Err(SendError::Transient(e.to_string())),
-            };
-            if !resp.status().is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                let code = serde_json::from_str::<serde_json::Value>(&body)
-                    .ok()
-                    .and_then(|v| v["error_code"].as_i64());
-                return Err(classify_telegram_error(code, &body));
-            }
-        }
-        Ok(())
-    }
-
     pub async fn send_to(&self, chat_id: &str, message: &str) -> Result<()> {
-        self.send_to_with_mode(chat_id, message, "Markdown").await
-    }
-
-    async fn send_to_with_mode(
-        &self,
-        chat_id: &str,
-        message: &str,
-        parse_mode: &str,
-    ) -> Result<()> {
         let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
-
-        let disclaimer = if parse_mode == "HTML" {
-            "<i>This is not financial advice. Do your own research.</i>"
-        } else {
-            "_This is not financial advice. Do your own research._"
-        };
-        let footer = format!("\n\n{disclaimer}");
-        let chunks = split_message(message, 4096 - footer.len());
-
-        for (i, chunk) in chunks.iter().enumerate() {
-            let text = if i == chunks.len() - 1 {
-                format!("{chunk}{footer}")
-            } else {
-                chunk.to_string()
-            };
-
+        for chunk in split_message(message, TELEGRAM_MAX_CHARS) {
             let resp = self
                 .client
                 .post(&url)
                 .json(&SendMessagePayload {
                     chat_id,
-                    text: &text,
-                    parse_mode,
+                    text: &chunk,
+                    parse_mode: "HTML",
                     disable_web_page_preview: true,
                 })
                 .send()
                 .await
+                .map_err(redact)
                 .context("failed to send telegram message")?;
 
             if !resp.status().is_success() {
@@ -227,8 +317,13 @@ impl TelegramNotifier {
         Ok(())
     }
 
-    /// Send a GIF animation to a chat.
-    pub async fn send_animation(&self, chat_id: &str, gif_url: &str) -> Result<()> {
+    /// Send a GIF, optionally as a reply to `reply_to`.
+    pub async fn send_animation_reply(
+        &self,
+        chat_id: &str,
+        gif_url: &str,
+        reply_to: Option<i64>,
+    ) -> Result<()> {
         let url = format!(
             "https://api.telegram.org/bot{}/sendAnimation",
             self.bot_token
@@ -236,12 +331,21 @@ impl TelegramNotifier {
         let form = reqwest::multipart::Form::new()
             .text("chat_id", chat_id.to_string())
             .text("animation", gif_url.to_string());
+        let form = match reply_to {
+            Some(id) => form.text(
+                "reply_parameters",
+                serde_json::json!({"message_id": id, "allow_sending_without_reply": true})
+                    .to_string(),
+            ),
+            None => form,
+        };
         let resp = self
             .client
             .post(&url)
             .multipart(form)
             .send()
             .await
+            .map_err(redact)
             .context("failed to send telegram animation")?;
         if !resp.status().is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -250,85 +354,147 @@ impl TelegramNotifier {
         Ok(())
     }
 
-    /// Send a GIF to owner + all subscribers.
-    pub async fn broadcast_animation(
-        &self,
-        subscribers: &[(String, Option<String>)],
-        gif_url: &str,
-    ) {
-        let _ = self.send_animation(&self.chat_id, gif_url).await;
-        for (id, _) in subscribers {
-            if id != &self.chat_id {
-                let _ = self.send_animation(id, gif_url).await;
-            }
-        }
-    }
-
-    /// Poll for new commands. Returns (chat_id, command, username, first_name, full_text).
-    pub async fn poll_commands(
-        &self,
-    ) -> Vec<(String, String, Option<String>, Option<String>, String)> {
+    /// Long-poll for updates (commands and button taps). Blocks up to ~25 s
+    /// server-side. On error, sleeps 3 s and returns empty.
+    pub async fn poll_updates(&self) -> Vec<Update> {
         let offset = self.last_update_id.load(Ordering::Relaxed);
         let url = format!("https://api.telegram.org/bot{}/getUpdates", self.bot_token);
-
         let body = serde_json::json!({
             "offset": offset + 1,
-            "timeout": 0,
-            "allowed_updates": ["message"],
+            "timeout": 25,
+            "allowed_updates": ["message", "callback_query"],
         });
 
-        let resp = match self.client.post(&url).json(&body).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::debug!(err = format!("{e:#}"), "Telegram poll failed");
-                return vec![];
+        let result = async {
+            let resp = self
+                .client
+                .post(&url)
+                .json(&body)
+                .timeout(std::time::Duration::from_secs(35))
+                .send()
+                .await?;
+            resp.json::<serde_json::Value>().await
+        }
+        .await;
+
+        match result {
+            Ok(json) if !poll_response_ok(&json) => {
+                tracing::warn!(
+                    error_code = json["error_code"].as_i64(),
+                    description = json["description"].as_str(),
+                    "Telegram getUpdates returned ok=false"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                vec![]
             }
-        };
-
-        let json: serde_json::Value = match resp.json().await {
-            Ok(v) => v,
-            Err(_) => return vec![],
-        };
-
-        let mut commands = vec![];
-
-        if let Some(updates) = json["result"].as_array() {
-            for update in updates {
-                if let Some(update_id) = update["update_id"].as_i64() {
-                    self.last_update_id.store(update_id, Ordering::Relaxed);
-                }
-
-                let msg = &update["message"];
-                let text = msg["text"].as_str().unwrap_or("");
-                let chat_id = msg["chat"]["id"].as_i64().map(|id| id.to_string());
-                let username = msg["from"]["username"].as_str().map(|s| s.to_string());
-                let first_name = msg["from"]["first_name"].as_str().map(|s| s.to_string());
-
-                if let Some(chat_id) = chat_id
-                    && let Some(cmd) = text.strip_prefix('/')
-                {
-                    let cmd = cmd.split_whitespace().next().unwrap_or("");
-                    // Strip @bot_name suffix (e.g. /stats@MyBot)
-                    let cmd = cmd.split('@').next().unwrap_or(cmd);
-                    if !cmd.is_empty() {
-                        commands.push((
-                            chat_id,
-                            cmd.to_lowercase(),
-                            username.clone(),
-                            first_name.clone(),
-                            text.to_string(),
-                        ));
+            Ok(json) => {
+                for id in orphan_callback_ids(&json) {
+                    if let Err(e) = self
+                        .answer_callback(&id, Some("This button is outdated — /start"))
+                        .await
+                    {
+                        tracing::warn!(err = format!("{e:#}"), "Failed to answer orphan callback");
                     }
                 }
+                let (updates, max_id) = parse_updates(&json);
+                if let Some(id) = max_id {
+                    self.last_update_id.fetch_max(id, Ordering::Relaxed);
+                }
+                updates
+            }
+            Err(e) => {
+                tracing::debug!(err = format!("{:#}", redact(e)), "Telegram poll failed");
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                vec![]
             }
         }
-
-        commands
     }
+
+    /// Acknowledge a button tap, optionally showing a toast.
+    pub async fn answer_callback(&self, callback_id: &str, toast: Option<&str>) -> Result<()> {
+        let mut body = serde_json::json!({ "callback_query_id": callback_id });
+        if let Some(t) = toast {
+            body["text"] = serde_json::json!(t);
+        }
+        self.post_card("answerCallbackQuery", &body)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("answerCallbackQuery failed: {e}"))
+    }
+
+    /// Register the `/` command menu: `commands` for everyone, and
+    /// `commands + owner_only` for the owner chat (skipped when `owner_only` is empty).
+    pub async fn set_commands(
+        &self,
+        commands: &[(&str, &str)],
+        owner_only: &[(&str, &str)],
+    ) -> Result<()> {
+        self.post_card("setMyCommands", &commands_payload(commands, None))
+            .await
+            .map_err(|e| anyhow::anyhow!("setMyCommands failed: {e}"))?;
+        if !owner_only.is_empty() {
+            let all: Vec<(&str, &str)> = commands.iter().chain(owner_only).copied().collect();
+            self.post_card(
+                "setMyCommands",
+                &commands_payload(&all, Some(&self.chat_id)),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("setMyCommands (owner) failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Set the bot's long description and short (profile) description.
+    pub async fn set_descriptions(&self, description: &str, short: &str) -> Result<()> {
+        self.post_card(
+            "setMyDescription",
+            &serde_json::json!({ "description": description }),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("setMyDescription failed: {e}"))?;
+        self.post_card(
+            "setMyShortDescription",
+            &serde_json::json!({ "short_description": short }),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("setMyShortDescription failed: {e}"))?;
+        Ok(())
+    }
+
+    /// True when both the chat and the tapping user are the owner.
+    pub fn is_owner_tap(&self, chat_id: &str, from_id: &str) -> bool {
+        chat_id == self.chat_id && from_id == self.chat_id
+    }
+}
+
+/// Build a `setMyCommands` body; `scope_chat` limits it to one chat.
+pub(crate) fn commands_payload(
+    commands: &[(&str, &str)],
+    scope_chat: Option<&str>,
+) -> serde_json::Value {
+    let list: Vec<_> = commands
+        .iter()
+        .map(|(c, d)| serde_json::json!({ "command": c, "description": d }))
+        .collect();
+    let mut body = serde_json::json!({ "commands": list });
+    if let Some(chat) = scope_chat {
+        body["scope"] = serde_json::json!({ "type": "chat", "chat_id": chat });
+    }
+    body
+}
+
+/// True when a Bot API response body reports success.
+fn poll_response_ok(json: &serde_json::Value) -> bool {
+    json["ok"].as_bool() == Some(true)
 }
 
 /// Split `text` into chunks of at most `max_chars` characters, breaking at
 /// newline boundaries where possible. Each chunk is guaranteed ≤ `max_chars`.
+///
+/// Invariant: splitting happens only on `\n`, so every formatter must close
+/// its HTML tags within a single line (no tag may span a newline), or a chunk
+/// boundary could leave a tag open. A single line longer than `max_chars` is
+/// hard-split and may break a tag.
 fn split_message(text: &str, max_chars: usize) -> Vec<String> {
     if text.chars().count() <= max_chars {
         return vec![text.to_string()];
@@ -437,9 +603,190 @@ mod tests {
     }
 
     #[test]
+    fn test_split_never_splits_inside_a_tag() {
+        let msg = "<b>bold</b> line\n".repeat(300);
+        assert!(msg.chars().count() > 4000);
+        let chunks = split_message(&msg, 4000);
+        assert!(chunks.len() > 1);
+        for c in &chunks {
+            assert_eq!(c.matches("<b>").count(), c.matches("</b>").count(), "{c}");
+        }
+    }
+
+    #[test]
     fn test_split_exact_limit_no_split() {
         let msg = "abcde";
         let chunks = split_message(msg, 5);
         assert_eq!(chunks, vec!["abcde"]);
+    }
+
+    #[test]
+    fn test_classify_parse_error_is_transient() {
+        let body = r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities: Unsupported start tag \"x\" at byte offset 3"}"#;
+        assert!(matches!(
+            classify_telegram_error(Some(400), body),
+            SendError::Transient(_)
+        ));
+    }
+
+    #[test]
+    fn card_text_cut_inside_tag_leaves_no_unclosed_tag() {
+        let budget = TELEGRAM_MAX_CHARS - html::visible_len(FOOTER);
+        let text = format!(
+            "{}{}",
+            "x".repeat(budget - 1 - 6),
+            r#"<a href="https://x">link</a>"#.repeat(5)
+        );
+        let t = card_text(&text, true);
+        let body = t.strip_suffix(FOOTER).unwrap();
+        assert!(body.ends_with("link</a>…"), "{body}");
+        assert_eq!(body.matches("<a ").count(), 1);
+    }
+
+    #[test]
+    fn card_text_keeps_a_list_whose_markup_alone_exceeds_the_limit() {
+        let line = r#"<a href="https://polymarket.com/profile/0x1234567890abcdef1234567890abcdef12345678">name</a>"#;
+        let text = vec![line; 100].join("\n");
+        assert!(text.len() > TELEGRAM_MAX_CHARS);
+        assert_eq!(card_text(&text, false), text);
+    }
+
+    #[test]
+    fn an_edit_that_changes_nothing_succeeds() {
+        let body =
+            r#"{"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}"#;
+        assert!(unchanged_is_ok::<()>(Err(classify_telegram_error(Some(400), body))).is_ok());
+        let other = r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#;
+        assert!(unchanged_is_ok::<()>(Err(classify_telegram_error(Some(400), other))).is_err());
+    }
+
+    #[tokio::test]
+    async fn network_errors_do_not_contain_the_token() {
+        let mut n = TelegramNotifier::new("123:SECRET", "1", BotKind::Copy);
+        n.client = Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+            .build()
+            .unwrap();
+        let errors = [
+            format!("{:#}", n.answer_callback("1", None).await.unwrap_err()),
+            format!("{:#}", n.send_to("1", "hi").await.unwrap_err()),
+            format!(
+                "{:#}",
+                n.send_animation_reply("1", "g", None).await.unwrap_err()
+            ),
+        ];
+        for e in errors {
+            assert!(!e.contains("SECRET"), "{e}");
+        }
+    }
+
+    #[test]
+    fn classify_narrowed_400s() {
+        let bad_button =
+            r#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_DATA_INVALID"}"#;
+        assert!(matches!(
+            classify_telegram_error(Some(400), bad_button),
+            SendError::Transient(_)
+        ));
+        let gone = r#"{"ok":false,"error_code":400,"description":"Bad Request: Chat Not Found"}"#;
+        assert!(matches!(
+            classify_telegram_error(Some(400), gone),
+            SendError::Permanent(_)
+        ));
+        let deact = r#"{"ok":false,"error_code":400,"description":"Bad Request: PEER_ID_INVALID"}"#;
+        assert!(matches!(
+            classify_telegram_error(Some(400), deact),
+            SendError::Permanent(_)
+        ));
+        assert!(matches!(
+            classify_telegram_error(Some(403), "Forbidden: whatever"),
+            SendError::Permanent(_)
+        ));
+    }
+
+    #[test]
+    fn card_text_truncates_at_line_boundary() {
+        // Vary the offset so the raw cut lands at every position of the line.
+        for pad in 0..20 {
+            let text = format!(
+                "{}{}",
+                "p".repeat(pad),
+                "<code>x</code> line\n".repeat(1000)
+            );
+            assert!(text.chars().count() > TELEGRAM_MAX_CHARS);
+            let t = card_text(&text, true);
+            assert_eq!(
+                t.matches("<code>").count(),
+                t.matches("</code>").count(),
+                "pad {pad}"
+            );
+            assert!(html::visible_len(&t) <= TELEGRAM_MAX_CHARS);
+            assert!(t.contains("…"));
+        }
+    }
+
+    #[test]
+    fn not_modified_detected() {
+        let b = r#"{"ok":false,"error_code":400,"description":"Bad Request: message is not modified: specified new message content and reply markup are exactly the same"}"#;
+        assert!(is_not_modified(b));
+        let c = r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#;
+        assert!(!is_not_modified(c));
+    }
+
+    #[test]
+    fn card_text_truncates_with_ellipsis_and_footer() {
+        let long = "x".repeat(5000);
+        let t = card_text(&long, true);
+        assert_eq!(html::visible_len(&t), 4096);
+        assert!(t.ends_with(FOOTER));
+        assert!(t.trim_end_matches(FOOTER).ends_with('…'));
+        let short = card_text("hi", true);
+        assert_eq!(short, format!("hi{FOOTER}"));
+    }
+
+    #[test]
+    fn card_text_without_footer_uses_the_whole_budget() {
+        assert_eq!(card_text("hi", false), "hi");
+        let full = "a".repeat(TELEGRAM_MAX_CHARS);
+        assert_eq!(card_text(&full, false), full);
+    }
+
+    #[test]
+    fn commands_payload_default_and_chat_scope() {
+        let p = commands_payload(&[("stats", "Portfolio")], None);
+        assert_eq!(
+            p,
+            serde_json::json!({"commands":[{"command":"stats","description":"Portfolio"}]})
+        );
+        let p = commands_payload(&[("stats", "Portfolio")], Some("42"));
+        assert_eq!(
+            p["scope"],
+            serde_json::json!({"type":"chat","chat_id":"42"})
+        );
+        assert_eq!(p["commands"][0]["command"], "stats");
+    }
+
+    #[test]
+    fn owner_chat_id_returned() {
+        let n = TelegramNotifier::new("t", "42", BotKind::Trading);
+        assert_eq!(n.owner_chat_id(), "42");
+    }
+
+    #[test]
+    fn owner_tap_requires_both_ids() {
+        let n = TelegramNotifier::new("t", "42", BotKind::Trading);
+        assert!(n.is_owner_tap("42", "42"));
+        assert!(!n.is_owner_tap("42", "7"));
+        assert!(!n.is_owner_tap("7", "42"));
+    }
+
+    #[test]
+    fn poll_response_ok_detects_telegram_errors() {
+        let conflict = serde_json::json!({"ok": false, "error_code": 409,
+            "description": "Conflict: terminated by other getUpdates request"});
+        assert!(!poll_response_ok(&conflict));
+        assert!(poll_response_ok(
+            &serde_json::json!({"ok": true, "result": []})
+        ));
     }
 }

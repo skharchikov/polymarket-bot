@@ -7,9 +7,13 @@ use tokio::sync::{RwLock, mpsc};
 use crate::execution::BetExecutor;
 use crate::scanner::ws::ActivityAlert;
 use crate::state::AppState;
+use crate::telegram::routes::Route;
 use polymarket_common::format;
 use polymarket_common::metrics;
 use polymarket_common::storage::portfolio::BetSide;
+use polymarket_common::telegram::html;
+use polymarket_common::telegram::keyboard::{Button, Keyboard};
+use polymarket_common::telegram::screen::Screen;
 
 pub async fn alert_loop(
     state: Arc<AppState>,
@@ -79,20 +83,43 @@ pub async fn alert_loop(
 
             let trade_info = alert
                 .trade_size
-                .map(|s| format!(" | Trade: `${s:.0}`"))
+                .map(|s| format!(" | Trade: <code>${s:.0}</code>"))
                 .unwrap_or_default();
             let arrow = if delta_pct > 0.0 { "📈" } else { "📉" };
-            let q = format::truncate(&bet.question, 50);
+            let q = html::i(&format::truncate(&bet.question, 50));
             let msg = format!(
-                "{arrow} *Price Move* on open bet\n\n\
-                 📋 _{q}_\n\
-                 💰 `{prev:.1}¢` → `{now:.1}¢` ({delta:+.1}%){trade}",
+                "{arrow} <b>Price Move</b> on open bet\n\n\
+                 📋 {q}\n\
+                 💰 <code>{prev:.1}¢</code> → <code>{now:.1}¢</code> ({delta:+.1}%){trade}",
                 prev = alert.prev_price * 100.0,
                 now = alert.price * 100.0,
                 delta = delta_pct,
                 trade = trade_info,
             );
-            let _ = notifier.send(&msg).await;
+            let mut buttons = Vec::new();
+            if !bet.url.is_empty() {
+                buttons.push(Button::url("🔗 Polymarket", bet.url.clone()));
+            }
+            buttons.push(Button::cb(
+                "🎯 Bet card",
+                Route::Bet {
+                    id: bet.id,
+                    expanded: false,
+                    alert: false,
+                }
+                .to_data(),
+            ));
+            let screen = Screen {
+                text: msg,
+                keyboard: Keyboard::new().row(buttons),
+                footer: true,
+            };
+            if let Err(e) = notifier
+                .send_card(notifier.owner_chat_id(), &screen, None)
+                .await
+            {
+                tracing::warn!(err = %e, "Price-move alert failed");
+            }
             continue;
         }
 
@@ -133,10 +160,7 @@ pub async fn alert_loop(
                 )];
                 let corr_decisions =
                     super::portfolio_correlation_check(scanner, portfolio, &corr_candidates).await;
-                let corr_reason = corr_decisions
-                    .first()
-                    .map(|d| d.reason.clone())
-                    .unwrap_or_default();
+                let correlation = corr_decisions.first().map_or("", |d| d.reason.as_str());
                 if let Some(decision) = corr_decisions.first()
                     && !decision.keep
                 {
@@ -150,12 +174,12 @@ pub async fn alert_loop(
                         BetSide::No => "🔴 NO",
                     };
                     let msg = format!(
-                        "🚫 *WS Correlation check blocked bet*\n\
-                             {side} on _{question}_\n\
-                             💬 _{reason}_",
+                        "🚫 <b>WS Correlation check blocked bet</b>\n\
+                             {side} on {question}\n\
+                             💬 {reason}",
                         side = side_emoji,
-                        question = format::truncate(&signal.question, 60),
-                        reason = decision.reason,
+                        question = html::i(&format::truncate(&signal.question, 60)),
+                        reason = html::i(&decision.reason),
                     );
                     let _ = notifier.send(&msg).await;
                     continue;
@@ -172,31 +196,20 @@ pub async fn alert_loop(
                         continue;
                     }
                 };
-                match exec.place(&pb).await {
-                    Ok(placed) => {
+                match exec.place(&pb, correlation, true).await {
+                    Ok(None) => {}
+                    Ok(Some(bet_id)) => {
                         last_ws_bet = std::time::Instant::now();
                         ws_bets_today += 1;
-                        let side_emoji = match signal.side {
-                            BetSide::Yes => "🟢 YES",
-                            BetSide::No => "🔴 NO",
-                        };
-                        let msg = format!(
-                            "⚡ *WS-Triggered Bet* ({label} {strat_name})\n\
-                             {signal_msg}\n\n\
-                             💸 Bet: *{side}* `€{cost:.2}` ({shares:.1} shares @ `{price:.1}¢`)\n\
-                             💰 Strategy bankroll: `€{bankroll:.2}`\n\
-                             ✅ _Correlation: {corr_reason}_",
-                            label = pb.strat.label(),
-                            strat_name = pb.strat.name,
-                            side = side_emoji,
-                            signal_msg = signal.to_telegram_message(),
-                            cost = pb.sizing.bet_amount,
-                            shares = pb.sizing.shares,
-                            price = pb.sizing.slipped_price * 100.0,
-                            bankroll = placed.strat_bankroll,
-                            corr_reason = corr_reason,
-                        );
-                        state.broadcaster.broadcast(&msg).await;
+                        state
+                            .broadcaster
+                            .bet_alert(
+                                bet_id,
+                                "bet_alert",
+                                Some(pb.strat.max_signals_per_day),
+                                |_, _| None,
+                            )
+                            .await;
                     }
                     Err(e) => {
                         tracing::error!(err = format!("{e:#}"), "Failed to place WS-triggered bet");

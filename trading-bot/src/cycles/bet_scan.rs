@@ -8,6 +8,7 @@ use crate::state::AppState;
 use polymarket_common::format;
 use polymarket_common::metrics;
 use polymarket_common::storage::portfolio::BetSide;
+use polymarket_common::telegram::html;
 
 pub async fn bet_scan_cycle(state: &AppState, seen_headlines: &mut HashSet<String>) -> Result<()> {
     let portfolio = state.portfolio.as_ref();
@@ -120,69 +121,36 @@ pub async fn bet_scan_cycle(state: &AppState, seen_headlines: &mut HashSet<Strin
                     state
                         .broadcaster
                         .notify_owner(&format!(
-                            "🚫 *Correlation check blocked bet*\n\
-                             {side} on _{question}_\n\
-                             💬 _{reason}_",
+                            "🚫 <b>Correlation check blocked bet</b>\n\
+                             {side} on {question}\n\
+                             💬 {reason}",
                             side = side_emoji,
-                            question = format::truncate(&signal.question, 60),
-                            reason = decision.reason,
+                            question = html::i(&format::truncate(&signal.question, 60)),
+                            reason = html::i(&decision.reason),
                         ))
                         .await;
                     continue;
                 }
 
-                match exec.place(pb).await {
-                    Ok(placed) => {
+                match exec.place(pb, &decision.reason, false).await {
+                    Ok(None) => {}
+                    Ok(Some(bet_id)) => {
                         bets_placed.push(format!(
                             "{} {} €{:.2}",
                             strat.label(),
-                            format::truncate(&signal.question, 40),
+                            html::escape(&format::truncate(&signal.question, 40)),
                             pb.sizing.bet_amount,
                         ));
 
-                        let news_section = if !signal.context.news_headlines.is_empty() {
-                            let headlines: Vec<String> = signal
-                                .context
-                                .news_headlines
-                                .iter()
-                                .take(3)
-                                .map(|h| format!("  • _{}_", format::truncate(h, 80)))
-                                .collect();
-                            format!("\n📰 *Triggered by:*\n{}\n", headlines.join("\n"))
-                        } else {
-                            String::new()
-                        };
-
-                        let side_emoji = match signal.side {
-                            BetSide::Yes => "🟢 YES",
-                            BetSide::No => "🔴 NO",
-                        };
-                        let msg = format!(
-                            "{label} *{strat_name}*\n\
-                             {signal_msg}\n\
-                             {news}\n\
-                             💸 *Bet: {side}*\n\
-                             💵 Stake: `€{cost:.2}` ({shares:.1} shares @ `{price:.1}¢`)\n\
-                             🏷 Fees: `€{fee:.2}` (slippage + trading)\n\
-                             💰 Strategy bankroll: `€{bankroll:.2}`\n\
-                             📊 Open bets: {open} | Strategy signals: {today}/{max}\n\
-                             ✅ _Correlation: {corr_reason}_",
-                            label = strat.label(),
-                            strat_name = strat.name,
-                            signal_msg = signal.to_telegram_message(),
-                            news = news_section,
-                            side = side_emoji,
-                            cost = pb.sizing.bet_amount,
-                            shares = pb.sizing.shares,
-                            price = pb.sizing.slipped_price * 100.0,
-                            fee = pb.sizing.fee,
-                            bankroll = placed.strat_bankroll,
-                            open = placed.open_count,
-                            today = placed.strat_signals_today,
-                            max = strat.max_signals_per_day,
-                            corr_reason = decision.reason,
-                        );
-                        state.broadcaster.broadcast(&msg).await;
+                        state
+                            .broadcaster
+                            .bet_alert(
+                                bet_id,
+                                "bet_alert",
+                                Some(strat.max_signals_per_day),
+                                |_, _| None,
+                            )
+                            .await;
 
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
@@ -216,14 +184,14 @@ pub async fn bet_scan_cycle(state: &AppState, seen_headlines: &mut HashSet<Strin
                 let sources: String = result
                     .source_counts
                     .iter()
-                    .map(|(name, count)| format!("{name}(`{count}`)"))
+                    .map(|(name, count)| format!("{}(<code>{count}</code>)", html::escape(name)))
                     .collect::<Vec<_>>()
                     .join(" · ");
 
                 let mut summary = format!(
                     "📡 {sources}\n\
-                     📊 `{eligible}` markets, `{matched}` matched → `{assessed}` assessed\n\
-                     🎯 `{bets}` bets placed, `{candidates}` candidates, `{gate_rej}` gate rejected",
+                     📊 <code>{eligible}</code> markets, <code>{matched}</code> matched → <code>{assessed}</code> assessed\n\
+                     🎯 <code>{bets}</code> bets placed, <code>{candidates}</code> candidates, <code>{gate_rej}</code> gate rejected",
                     eligible = result.markets_scanned,
                     matched = result.news_matched,
                     assessed = result.llm_assessed,
@@ -233,7 +201,7 @@ pub async fn bet_scan_cycle(state: &AppState, seen_headlines: &mut HashSet<Strin
                 );
 
                 if !bets_placed.is_empty() {
-                    summary.push_str("\n\n✅ *Bets placed:*");
+                    summary.push_str("\n\n✅ <b>Bets placed:</b>");
                     for b in &bets_placed {
                         summary.push_str(&format!("\n  {b}"));
                     }

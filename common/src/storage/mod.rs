@@ -8,3 +8,4 @@ pub mod postgres;
 mod predictions;
 mod reports;
 mod subscribers;
+pub mod telegram_messages;

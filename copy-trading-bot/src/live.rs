@@ -4,12 +4,15 @@ use std::time::Duration;
 
 use crate::config::CopyTradingConfig;
 use crate::cycles;
-use crate::scanner::copy_trader::CopyTraderMonitor;
+use crate::scanner::copy_trader::{CopyTraderMonitor, refresh_followed_trader_stats};
+use crate::scanner::leaderboard_cache::{LEADERBOARD_TTL, LeaderboardCache};
 use crate::state::AppState;
 use crate::telegram::notifier::{BotKind, TelegramNotifier};
 use polymarket_common::metrics;
 use polymarket_common::polymarket::{CLOB_API, GAMMA_API, PolymarketClient};
-use polymarket_common::runtime::{self, Broadcaster, shutdown_signal};
+use polymarket_common::runtime::{self, BotProfile, Broadcaster, shutdown_signal};
+
+const TRADER_STATS_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
     tracing::info!(
@@ -25,6 +28,27 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
         &cfg.telegram_chat_id,
         BotKind::Copy,
     ));
+    runtime::publish_profile(
+        &notifier,
+        &BotProfile {
+            commands: &[
+                ("start", "Main menu"),
+                ("stats", "Portfolio statistics"),
+                ("copy", "Copied positions"),
+                ("traders", "Followed traders"),
+                ("leaderboard", "Top traders"),
+                ("help", "Help"),
+            ],
+            owner_commands: &[
+                ("follow", "Follow a trader (owner)"),
+                ("unfollow", "Unfollow a trader (owner)"),
+                ("subscribers", "List subscribers (owner)"),
+            ],
+            description: "Copies top Polymarket traders and reports every trade.",
+            short_description: "Polymarket copy-trading results",
+        },
+    )
+    .await;
     let Some((portfolio, _pool)) =
         runtime::connect_portfolio(&cfg.database_url, &notifier, "Copy Trading Bot").await?
     else {
@@ -40,7 +64,7 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
 
     let _ = notifier
         .send(&format!(
-            "👥 *Copy Trading Bot* started\n\n\
+            "👥 <b>Copy Trading Bot</b> started\n\n\
              ⏱ Poll interval: every {}min",
             cfg.copy_trade_interval_mins,
         ))
@@ -56,29 +80,31 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
         monitor: Arc::clone(&monitor),
         cfg: Arc::clone(&cfg),
         pm: PolymarketClient::with_base_urls(http.clone(), GAMMA_API, CLOB_API),
+        quick_pm: PolymarketClient::new(Duration::from_secs(5))?,
+        leaderboard: LeaderboardCache::new(LEADERBOARD_TTL),
         http,
         broadcaster: Broadcaster::start(Arc::clone(&portfolio), Arc::clone(&notifier)),
     });
 
-    // Telegram command polling loop
-    let cmd_state = Arc::clone(&state);
-    let command_loop = tokio::spawn(async move {
-        let st = Arc::clone(&cmd_state);
-        runtime::run_command_loop(&cmd_state.notifier, &cmd_state.portfolio, move |c| {
-            let st = Arc::clone(&st);
-            async move {
-                crate::telegram::commands::handle_command(
-                    &c.cmd,
-                    &c.chat_id,
-                    &c.full_text,
-                    c.first_name.as_deref(),
-                    &st,
-                )
-                .await
-            }
-        })
-        .await
+    // Keeps rank / PnL on trader lists and copy alerts current.
+    let stats_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            refresh_followed_trader_stats(&stats_state.http, &stats_state.portfolio).await;
+            tokio::time::sleep(TRADER_STATS_INTERVAL).await;
+        }
     });
+
+    // Telegram commands, messages and button taps
+    let cmd_state = Arc::clone(&state);
+    let command_loop = tokio::spawn(runtime::run_update_loop(
+        Arc::clone(&notifier),
+        Arc::clone(&portfolio),
+        move |update| {
+            let st = Arc::clone(&cmd_state);
+            async move { crate::telegram::commands::handle_update(&st, update).await }
+        },
+    ));
 
     // Copy trade main loop
     let ct_state = Arc::clone(&state);

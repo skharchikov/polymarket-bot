@@ -2,7 +2,6 @@ use anyhow::Result;
 use std::time::Duration;
 
 use crate::state::AppState;
-use polymarket_common::storage::portfolio::BetSide;
 
 pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
     let portfolio = state.portfolio.as_ref();
@@ -13,36 +12,11 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
         match state.pm.resolution(market_id).await {
             Ok(Some(yes_won)) => {
                 if let Some(r) = portfolio.resolve_bet(market_id, yes_won).await? {
-                    let emoji = if r.won { "✅" } else { "❌" };
                     let result_label = if r.won { "WON" } else { "LOST" };
-                    let side_emoji = match r.side {
-                        BetSide::Yes => "🟢 YES",
-                        BetSide::No => "🔴 NO",
-                    };
-                    let roi = bet_roi(r.pnl, r.cost, r.entry_fee);
-                    let msg = format!(
-                        "{emoji} *Copy Bet {result_label}* ({strat})\n\n\
-                         📋 _{question}_\n\
-                         🎲 Side: *{side}* — {shares:.1} shares @ `{price:.1}¢`\n\
-                         💵 Stake: `€{cost:.2}` → PnL: `€{pnl:+.2}` ({roi:+.0}%)\n\n\
-                         💰 Strategy bankroll: `€{bankroll:.2}`\n\
-                         📊 Strategy: {sw}W/{sl}L `€{sp:+.2}` | All: {wins}W/{losses}L `€{total_pnl:+.2}`",
-                        strat = r.strategy,
-                        question = r.question,
-                        side = side_emoji,
-                        shares = r.shares,
-                        price = r.entry_price * 100.0,
-                        cost = r.cost,
-                        pnl = r.pnl,
-                        bankroll = r.bankroll,
-                        sw = r.strat_wins,
-                        sl = r.strat_losses,
-                        sp = r.strat_pnl,
-                        wins = r.total_wins,
-                        losses = r.total_losses,
-                        total_pnl = r.total_pnl,
-                    );
-                    state.broadcaster.broadcast(&msg).await;
+                    state
+                        .broadcaster
+                        .close("copy_alert", &r, None, None, None)
+                        .await;
                     tracing::info!(
                         market = %market_id,
                         strategy = %r.strategy,
@@ -60,18 +34,32 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
         }
     }
 
+    // Prune old card ids once per UTC day.
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let last_prune = portfolio
+        .get_text_pub("last_card_prune:copy")
+        .await
+        .unwrap_or_default();
+    if last_prune != today {
+        match portfolio.prune_cards(60).await {
+            Ok(n) => {
+                if n > 0 {
+                    tracing::info!(removed = n, "Pruned old telegram card ids");
+                }
+                if let Err(e) = portfolio
+                    .upsert_text_pub("last_card_prune:copy", &today)
+                    .await
+                {
+                    tracing::warn!(err = format!("{e:#}"), "Failed to record card prune date");
+                }
+            }
+            Err(e) => tracing::warn!(err = format!("{e:#}"), "Failed to prune card ids"),
+        }
+    }
+
     tracing::info!(
         open_copy_bets = open_ids.len(),
         "Copy housekeeping cycle complete"
     );
     Ok(())
-}
-
-fn bet_roi(pnl: f64, cost: f64, entry_fee: f64) -> f64 {
-    let total_invested = cost + entry_fee;
-    if total_invested > 0.0 {
-        pnl / total_invested * 100.0
-    } else {
-        0.0
-    }
 }

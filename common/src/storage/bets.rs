@@ -3,7 +3,9 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
-use super::portfolio::{Bet, BetContext, BetSide, CopyRef, Ledger, NewBet};
+use super::portfolio::{
+    Account, Bet, BetContext, BetLive, BetSide, CopyRef, EXIT_FEE_PCT, Ledger, NewBet,
+};
 use super::postgres::{PgPortfolio, ResolvedBet};
 use crate::polymarket::PolymarketClient;
 
@@ -164,9 +166,8 @@ impl PgPortfolio {
             BetSide::No => !yes_won,
         };
 
-        let fee_pct = 0.02;
         let gross_payout = if bet_won { shares } else { 0.0 };
-        let exit_fee = gross_payout * fee_pct;
+        let exit_fee = gross_payout * EXIT_FEE_PCT;
         let net_payout = gross_payout - exit_fee;
         // PnL includes both entry and exit fees for accurate accounting
         let pnl = net_payout - cost - entry_fee;
@@ -230,6 +231,7 @@ impl PgPortfolio {
         let strat_pnl: f64 = strat_resolved.iter().filter_map(|b| b.pnl).sum();
 
         Ok(Some(ResolvedBet {
+            bet_id,
             question,
             side,
             won: bet_won,
@@ -298,9 +300,8 @@ impl PgPortfolio {
 
         // Selling shares at current market price
         let sell_price = side.price_from_yes(current_yes_price);
-        let fee_pct = 0.02;
         let gross_payout = r.shares * sell_price;
-        let exit_fee = gross_payout * fee_pct;
+        let exit_fee = gross_payout * EXIT_FEE_PCT;
         let net_payout = gross_payout - exit_fee;
         let pnl = net_payout - r.cost - r.fee_paid;
 
@@ -368,6 +369,7 @@ impl PgPortfolio {
         let strat_pnl: f64 = strat_resolved.iter().filter_map(|b| b.pnl).sum();
 
         Ok(Some(ResolvedBet {
+            bet_id: r.id,
             question: r.question,
             side,
             won: bet_won,
@@ -477,6 +479,76 @@ impl PgPortfolio {
     pub async fn all_bets(&self) -> Result<Vec<Bet>> {
         self.fetch_bets("SELECT * FROM bets ORDER BY placed_at DESC")
             .await
+    }
+
+    /// Fetch one bet by id; `None` if it does not exist.
+    pub async fn bet_by_id(&self, id: i32) -> Result<Option<Bet>> {
+        let row: Option<BetRow> = sqlx::query_as("SELECT * FROM bets WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.into_bet()))
+    }
+
+    /// Live extras for a bet card. A resolved bet gets none.
+    ///
+    /// `max_signals` is the strategy's daily limit (ignored for copies).
+    pub async fn bet_live(
+        &self,
+        pm: &PolymarketClient,
+        bet: &Bet,
+        max_signals: Option<usize>,
+    ) -> BetLive {
+        if bet.resolved {
+            return BetLive::default();
+        }
+        let (price, account) = tokio::join!(
+            pm.yes_price(&bet.market_id),
+            self.bet_account(bet, max_signals)
+        );
+        BetLive {
+            yes_price: price.ok().flatten(),
+            account,
+        }
+    }
+
+    /// The bankroll behind `bet`; `None` (logged) when it cannot be loaded.
+    pub async fn bet_account(&self, bet: &Bet, max_signals: Option<usize>) -> Option<Account> {
+        let load = async {
+            let bankroll = self.strategy_bankroll(&bet.strategy).await?;
+            if bet.ledger() == Ledger::Copy {
+                let (wins, losses, pnl) = self.copy_trader_record(&bet.strategy).await?;
+                return anyhow::Ok(Account::Trader {
+                    wins,
+                    losses,
+                    pnl,
+                    bankroll,
+                });
+            }
+            let (open,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM bets WHERE strategy = $1 AND resolved = false",
+            )
+            .bind(&bet.strategy)
+            .fetch_one(&self.pool)
+            .await?;
+            Ok(Account::Strategy {
+                bankroll,
+                open: open as usize,
+                signals_today: self.strategy_signals_today(&bet.strategy).await?,
+                max_signals,
+            })
+        };
+        match load.await {
+            Ok(a) => Some(a),
+            Err(e) => {
+                tracing::warn!(
+                    err = format!("{e:#}"),
+                    bet_id = bet.id,
+                    "Failed to load bet account"
+                );
+                None
+            }
+        }
     }
 
     pub(super) async fn fetch_bets(&self, query: &'static str) -> Result<Vec<Bet>> {

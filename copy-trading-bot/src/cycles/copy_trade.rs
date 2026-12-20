@@ -2,11 +2,12 @@ use anyhow::Result;
 
 use crate::scanner::copy_trader::fetch_trader_username;
 use crate::state::AppState;
-use polymarket_common::format;
+use crate::telegram::screens;
 use polymarket_common::metrics;
 use polymarket_common::pricing::kelly::fractional_kelly;
 use polymarket_common::signal::SignalSource;
 use polymarket_common::storage::portfolio::{BetSide, CopyRef, NewBet};
+use polymarket_common::telegram::html;
 
 /// Default bankroll for a newly followed trader.
 pub const COPY_TRADER_STARTING_BANKROLL: f64 = 1000.0;
@@ -114,28 +115,21 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
                     .await
                 {
                     Ok(Some(r)) => {
-                        let side_emoji = match r.side {
-                            BetSide::Yes => "🟢 YES",
-                            BetSide::No => "🔴 NO",
-                        };
-                        let msg = format!(
-                            "👥 *Copy Exit*\n\
-                             📋 _{question}_\n\
-                             🎲 Side: *{side}* — {shares:.1} shares @ `{entry:.1}¢` → `{now:.1}¢`\n\
-                             👤 Trader: `{trader}` sold at `{sold:.1}¢`\n\
-                             💵 PnL: `€{pnl:+.2}`\n\
-                             💰 Trader bankroll: `€{bankroll:.2}`",
-                            question = format::truncate(&r.question, 60),
-                            side = side_emoji,
-                            shares = r.shares,
-                            entry = r.entry_price * 100.0,
-                            now = current_yes_price * 100.0,
-                            trader = trader_name,
-                            sold = trade.price * 100.0,
-                            pnl = r.pnl,
-                            bankroll = r.bankroll,
+                        let extra = format!(
+                            "👤 Trader {} sold at <code>{:.1}¢</code>",
+                            html::escape(trader_name),
+                            trade.price * 100.0
                         );
-                        state.broadcaster.broadcast(&msg).await;
+                        state
+                            .broadcaster
+                            .close(
+                                "copy_alert",
+                                &r,
+                                Some(bet.side.price_from_yes(current_yes_price)),
+                                Some(&extra),
+                                None,
+                            )
+                            .await;
                         tracing::info!(
                             market = %gamma_id,
                             trader = %trader_name,
@@ -333,10 +327,16 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
             event_slug: market.event_slug().map(String::from),
             features: None,
             copy_ref: Some(CopyRef {
-                trader: trader_display.clone(),
+                trader: trader
+                    .as_ref()
+                    .and_then(|t| t.username.as_deref())
+                    .unwrap_or(wallet_short)
+                    .to_string(),
                 wallet: dt.trader_wallet.clone(),
                 price: trade.price,
                 size_usd: trade.size_usd,
+                rank: trader.as_ref().and_then(|t| t.rank),
+                pnl: trader.as_ref().and_then(|t| t.pnl),
             }),
             category: None,
         };
@@ -355,34 +355,19 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
             .await;
 
         match portfolio.place_bet(&new_bet).await {
-            Ok(_bet_id) => {
+            Ok(bet_id) => {
                 let new_bankroll = portfolio.strategy_bankroll(&strategy_name).await?;
                 let open_count = portfolio.open_bets().await?.len();
                 metrics::record_bet(&strategy_name, SignalSource::CopyTrade.as_str(), bet_amount);
                 metrics::record_bankroll(&strategy_name, new_bankroll);
                 metrics::record_open_bets(open_count as u64);
 
-                // Get trader's record with us
-                let trader_record = portfolio.copy_trader_record(&strategy_name).await?;
-
-                let msg = polymarket_common::format::format_copy_bet(
-                    &polymarket_common::format::CopyBetNotif {
-                        question: &format::truncate(&market.question, 60),
-                        cost: bet_amount,
-                        shares,
-                        price_cents: slipped_price * 100.0,
-                        edge_pct: edge * 100.0,
-                        kelly_pct: kelly * 100.0,
-                        ml_info: "🤖 Model: not available in copy-trading-bot",
-                        trader_display: &trader_display,
-                        wins: trader_record.0,
-                        losses: trader_record.1,
-                        trader_pnl: trader_record.2,
-                        bankroll: new_bankroll,
-                        open: open_count,
-                    },
-                );
-                state.broadcaster.broadcast(&msg).await;
+                state
+                    .broadcaster
+                    .bet_alert(bet_id, "copy_alert", None, |bet, _| {
+                        Some(vec![screens::trader_button(bet, true)?])
+                    })
+                    .await;
                 bets_placed += 1;
             }
             Err(e) => {

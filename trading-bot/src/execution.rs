@@ -80,13 +80,6 @@ pub struct PendingBet<'a> {
     pub sizing: Sizing,
 }
 
-/// Portfolio state right after a placement, for notifications.
-pub struct Placed {
-    pub strat_bankroll: f64,
-    pub open_count: usize,
-    pub strat_signals_today: usize,
-}
-
 pub struct BetExecutor<'a> {
     state: &'a AppState,
 }
@@ -103,7 +96,7 @@ impl<'a> BetExecutor<'a> {
         }
     }
 
-    /// The first strategy (in configured order) with daily capacity that
+    /// The first running strategy (in configured order) with daily capacity that
     /// accepts and can afford `signal`. Every rejection is logged and pushed
     /// to `rejections` as a one-line summary.
     pub async fn select<'s>(
@@ -116,6 +109,10 @@ impl<'a> BetExecutor<'a> {
     {
         let portfolio = &self.state.portfolio;
         for strat in &self.state.strategies {
+            if portfolio.is_strategy_paused(&strat.name).await? {
+                tracing::info!(strategy = %strat.name, "Strategy paused, skipping signal");
+                continue;
+            }
             let sent = portfolio.strategy_signals_today(&strat.name).await?;
             if sent >= strat.max_signals_per_day {
                 tracing::info!(
@@ -184,11 +181,26 @@ impl<'a> BetExecutor<'a> {
     }
 
     /// Log the prediction, insert the bet (debiting bankroll and counters)
-    /// and record bet/bankroll/open-bet metrics.
-    pub async fn place(&self, pb: &PendingBet<'_>) -> Result<Placed> {
+    /// and record bet/bankroll/open-bet metrics. Returns the bet id, or `None`
+    /// when the strategy was paused after selection. Once the bet is saved, a
+    /// failed metrics query is only logged.
+    ///
+    /// `correlation` is the correlation check's reason and `price_move` marks
+    /// a bet triggered by a live price move; both are stored for the bet card.
+    pub async fn place(
+        &self,
+        pb: &PendingBet<'_>,
+        correlation: &str,
+        price_move: bool,
+    ) -> Result<Option<i32>> {
         let portfolio = &self.state.portfolio;
         let (signal, strat, z) = (pb.signal, pb.strat, &pb.sizing);
         let source = signal.source.as_str();
+
+        if portfolio.is_strategy_paused(&strat.name).await? {
+            tracing::info!(strategy = %strat.name, "Strategy paused, dropping selected bet");
+            return Ok(None);
+        }
 
         // Log prediction for Brier score tracking
         let _ = portfolio
@@ -203,7 +215,7 @@ impl<'a> BetExecutor<'a> {
             )
             .await;
 
-        portfolio
+        let bet_id = portfolio
             .place_bet(&NewBet {
                 market_id: signal.market_id.clone(),
                 question: signal.question.clone(),
@@ -219,7 +231,7 @@ impl<'a> BetExecutor<'a> {
                 kelly_size: z.kelly_size,
                 reasoning: signal.reasoning.clone(),
                 end_date: signal.end_date.clone(),
-                context: Some(signal.context.clone()),
+                context: Some(signal.bet_context(correlation, price_move)),
                 strategy: strat.name.clone(),
                 source: source.to_string(),
                 url: signal.polymarket_url.clone(),
@@ -230,26 +242,27 @@ impl<'a> BetExecutor<'a> {
             })
             .await?;
 
-        let strat_bankroll = portfolio.strategy_bankroll(&strat.name).await?;
-        let open_count = portfolio.open_bets().await?.len();
-        let strat_signals_today = portfolio.strategy_signals_today(&strat.name).await?;
         metrics::record_bet(&strat.name, source, z.bet_amount);
-        metrics::record_bankroll(&strat.name, strat_bankroll);
-        metrics::record_open_bets(open_count as u64);
         tracing::info!(
+            bet_id,
             strategy = %strat.name,
             market = %signal.question,
             side = %signal.side,
             cost = format_args!("€{:.2}", z.bet_amount),
             edge = format_args!("+{:.1}%", signal.edge * 100.0),
-            bankroll = format_args!("€{strat_bankroll:.2}"),
             "Bet placed"
         );
-        Ok(Placed {
-            strat_bankroll,
-            open_count,
-            strat_signals_today,
-        })
+        if let Err(e) = self.record_balances(&strat.name).await {
+            tracing::warn!(err = format!("{e:#}"), bet_id, "Failed to record balances");
+        }
+        Ok(Some(bet_id))
+    }
+
+    async fn record_balances(&self, strategy: &str) -> Result<()> {
+        let portfolio = &self.state.portfolio;
+        metrics::record_bankroll(strategy, portfolio.strategy_bankroll(strategy).await?);
+        metrics::record_open_bets(portfolio.open_bets().await?.len() as u64);
+        Ok(())
     }
 }
 

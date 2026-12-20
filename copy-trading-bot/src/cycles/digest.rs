@@ -2,13 +2,13 @@
 //!
 //! Once per day, at a configured UTC hour, broadcasts the month's top traders
 //! to all subscribers as *suggestions* to consider copying. This never follows
-//! anyone automatically — the reader chooses who to `/follow`.
+//! anyone automatically; the owner decides on the trader card.
 
 use anyhow::Result;
 use chrono::{Timelike, Utc};
 
-use crate::scanner::copy_trader::{fetch_leaderboard, format_top_traders_digest};
 use crate::state::AppState;
+use crate::telegram::screens::{digest_screen, digest_top};
 
 const LAST_DIGEST_KEY: &str = "last_digest_date";
 
@@ -35,7 +35,6 @@ pub enum DigestOutcome {
 /// Returns whether it sent so callers/tests can tell.
 pub async fn maybe_send_daily_digest(state: &AppState) -> Result<DigestOutcome> {
     let portfolio = state.portfolio.as_ref();
-    let http = &state.http;
     let cfg = state.cfg.as_ref();
     if !cfg.digest_enabled {
         return Ok(DigestOutcome::Skipped);
@@ -54,10 +53,24 @@ pub async fn maybe_send_daily_digest(state: &AppState) -> Result<DigestOutcome> 
         return Ok(DigestOutcome::Skipped);
     }
 
-    match fetch_leaderboard(http, "MONTH").await {
-        Ok(entries) => {
-            let msg = format_top_traders_digest(&entries, cfg.digest_top_n);
-            state.broadcaster.broadcast(&msg).await;
+    match digest_top(state).await {
+        Ok(top) if top.is_empty() => {
+            tracing::warn!("Digest leaderboard is empty; will retry next tick");
+            Ok(DigestOutcome::Skipped)
+        }
+        Ok(top) => {
+            let owner_card = digest_screen(state, &top, 0, true).await?;
+            let subscriber_card = digest_screen(state, &top, 0, false).await?;
+            state
+                .broadcaster
+                .broadcast_card(|viewer| {
+                    if viewer.is_owner {
+                        owner_card.clone()
+                    } else {
+                        subscriber_card.clone()
+                    }
+                })
+                .await;
             portfolio.upsert_text_pub(LAST_DIGEST_KEY, &today).await?;
             tracing::info!(top_n = cfg.digest_top_n, "Sent daily top-traders digest");
             Ok(DigestOutcome::Sent)

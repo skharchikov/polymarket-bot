@@ -20,6 +20,7 @@ pub struct RejectedSignal {
 /// Returned from resolve_bet with all context needed for a rich Telegram message.
 #[allow(dead_code)]
 pub struct ResolvedBet {
+    pub bet_id: i32,
     pub question: String,
     pub side: BetSide,
     pub won: bool,
@@ -134,7 +135,7 @@ impl FollowedTraderRow {
         FollowedTrader {
             id: self.id,
             proxy_wallet: self.proxy_wallet,
-            username: self.username,
+            username: self.username.and_then(crate::format::chosen_name),
             source: self.source,
             rank: self.rank,
             pnl: self.pnl,

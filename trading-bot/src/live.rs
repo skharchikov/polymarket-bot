@@ -13,7 +13,8 @@ use crate::strategy::StrategyProfile;
 use crate::telegram::notifier::{BotKind, TelegramNotifier};
 use polymarket_common::metrics;
 use polymarket_common::polymarket::PolymarketClient;
-use polymarket_common::runtime::{self, Broadcaster, shutdown_signal};
+use polymarket_common::runtime::{self, BotProfile, Broadcaster, shutdown_signal};
+use polymarket_common::telegram::html;
 
 pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
     tracing::info!(
@@ -32,6 +33,23 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
         &cfg.telegram_chat_id,
         BotKind::Trading,
     ));
+    runtime::publish_profile(
+        &notifier,
+        &BotProfile {
+            commands: &[
+                ("start", "Main menu"),
+                ("stats", "Portfolio statistics"),
+                ("open", "Open positions"),
+                ("brier", "Model calibration (Brier)"),
+                ("health", "Bot health"),
+                ("help", "Help"),
+            ],
+            owner_commands: &[],
+            description: "Polymarket signals from an ML model, with live results.",
+            short_description: "Polymarket ML signals & results",
+        },
+    )
+    .await;
     let Some((portfolio, pool)) =
         runtime::connect_portfolio(&cfg.database_url, &notifier, "Signal Bot").await?
     else {
@@ -91,9 +109,9 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
         };
         total_bankroll += s_bankroll;
         strat_lines.push(format!(
-            "{} *{}*: `€{:.2}` ({:+.1}%) | PnL `€{:+.2}` | {}W/{}L | {} open",
+            "{} <b>{}</b>: <code>€{:.2}</code> ({:+.1}%) | PnL <code>€{:+.2}</code> | {}W/{}L | {} open",
             strat.label(),
-            strat.name,
+            html::escape(&strat.name),
             s_bankroll,
             s_roi,
             s_pnl,
@@ -116,26 +134,29 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
     let build_tag = env!("BUILD_TAG");
     let changelog = env!("BUILD_CHANGELOG");
     let version_line = if !build_tag.is_empty() && format!("v{version}") != build_tag {
-        format!("`v{version}` (since {build_tag})")
+        format!(
+            "<code>v{version}</code> (since {})",
+            html::escape(build_tag)
+        )
     } else {
-        format!("`v{version}`")
+        format!("<code>v{version}</code>")
     };
 
     let changelog_section = if changelog == "No changes since last release" {
         String::new()
     } else {
-        format!("\n\n📝 *Changes:*\n{changelog}")
+        format!("\n\n📝 <b>Changes:</b>\n{}", html::escape(changelog))
     };
 
     let _ = notifier
         .send(&format!(
-            "🤖 *Polymarket Signal Bot* {version_line}\
+            "🤖 <b>Polymarket Signal Bot</b> {version_line}\
              {changelog_section}\n\n\
-             💰 Bankroll: `€{total_bankroll:.2}` (started: `€{starting:.2}`)\n\
-             💵 PnL: `€{total_pnl:+.2}` | ROI: `{total_roi:+.1}%`\n\
+             💰 Bankroll: <code>€{total_bankroll:.2}</code> (started: <code>€{starting:.2}</code>)\n\
+             💵 PnL: <code>€{total_pnl:+.2}</code> | ROI: <code>{total_roi:+.1}%</code>\n\
              📊 Open: {open_count} | Record: {wins}W/{losses}L\n\n\
              {strat_details}\n\n\
-             ⚙️ *Config:*\n\
+             ⚙️ <b>Config:</b>\n\
              ⏱ Bet scan: every {bet_min}min | News: {news_status} | HK: every {hk_min}min\n\
              🎯 Max {max_sig} signals/day (per strategy) | Kelly: {kelly:.0}%\n\
              🔍 Min edge: {edge:.0}% | Min volume: ${vol:.0}\n\
@@ -162,13 +183,15 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
             vol = cfg.min_volume,
             pipeline = if cfg.model_sidecar_url.is_empty() {
                 format!(
-                    "XGBoost → Bayesian (LLM fallback: `{}` {}-agent)",
-                    cfg.llm_model, cfg.consensus_agents
+                    "XGBoost → Bayesian (LLM fallback: <code>{}</code> {}-agent)",
+                    html::escape(&cfg.llm_model),
+                    cfg.consensus_agents
                 )
             } else {
                 format!(
-                    "Ensemble sidecar → Bayesian (LLM fallback: `{}` {}-agent)",
-                    cfg.llm_model, cfg.consensus_agents
+                    "Ensemble sidecar → Bayesian (LLM fallback: <code>{}</code> {}-agent)",
+                    html::escape(&cfg.llm_model),
+                    cfg.consensus_agents
                 )
             },
             sl = cfg.stop_loss_pct * 100.0,
@@ -207,14 +230,14 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
                             let m = ((age % 3600.0) / 60.0) as u64;
                             let _ = hk_state
                                 .notifier
-                                .send(&format!("🧠 *Model retrained* (age: {h}h {m}m)"))
+                                .send(&format!("🧠 <b>Model retrained</b> (age: {h}h {m}m)"))
                                 .await;
                             tracing::info!(age_secs = age, "Model retrain detected");
                         }
                         RetrainEvent::Overdue => {
                             let _ = hk_state
                                 .notifier
-                                .send("⚠️ *Model retrain overdue* — sidecar may have failed")
+                                .send("⚠️ <b>Model retrain overdue</b> — sidecar may have failed")
                                 .await;
                             tracing::warn!(age_secs = age, "Model retrain overdue");
                         }
@@ -244,16 +267,16 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
         }
     });
 
-    // Spawn Telegram command polling loop
+    // Telegram commands and button taps
     let cmd_state = Arc::clone(&state);
-    let command_loop = tokio::spawn(async move {
-        let st = Arc::clone(&cmd_state);
-        runtime::run_command_loop(&cmd_state.notifier, &cmd_state.portfolio, move |c| {
-            let st = Arc::clone(&st);
-            async move { crate::telegram::commands::handle_command(&c, &st).await }
-        })
-        .await
-    });
+    let command_loop = tokio::spawn(runtime::run_update_loop(
+        Arc::clone(&notifier),
+        Arc::clone(&portfolio),
+        move |update| {
+            let st = Arc::clone(&cmd_state);
+            async move { crate::telegram::commands::handle_update(&st, update).await }
+        },
+    ));
 
     // --- WebSocket price watcher ---
     let (alert_tx, alert_rx) = mpsc::channel::<ActivityAlert>(100);
