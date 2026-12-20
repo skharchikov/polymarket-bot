@@ -3,6 +3,7 @@
 use crate::storage::portfolio::Bet;
 use crate::telegram::cards::money;
 use crate::telegram::html;
+use crate::telegram::notifier::TELEGRAM_MAX_CHARS;
 
 /// Render a trader's display name as an HTML link to their Polymarket profile.
 ///
@@ -335,6 +336,7 @@ pub fn format_copy_stats(data: &CopyStatsData) -> String {
 
     if !data.trader_rows.is_empty() {
         msg.push_str("\n\n━━━━━━━━━━━━━━━━━━");
+        let mut entries = Vec::with_capacity(data.trader_rows.len());
         for t in &data.trader_rows {
             let roi_str = if t.starting_bankroll > 0.0 {
                 format!("<code>{:+.1}%</code>", t.pnl / t.starting_bankroll * 100.0)
@@ -347,8 +349,8 @@ pub fn format_copy_stats(data: &CopyStatsData) -> String {
                 String::new()
             };
             let name_link = profile_link(&t.name, &t.wallet);
-            msg.push_str(&format!(
-                "\n👤 {name}   <code>€{bankroll:.2}</code>   {wins}W/{losses}L   <code>€{pnl:+.2}</code> ({roi}){open}",
+            entries.push(format!(
+                "👤 {name}   <code>€{bankroll:.2}</code>   {wins}W/{losses}L   <code>€{pnl:+.2}</code> ({roi}){open}",
                 name = name_link,
                 bankroll = t.bankroll,
                 wins = t.wins,
@@ -358,6 +360,7 @@ pub fn format_copy_stats(data: &CopyStatsData) -> String {
                 open = open_str,
             ));
         }
+        return fit_list(msg, &entries, "\n", TELEGRAM_MAX_CHARS);
     }
 
     msg
@@ -388,16 +391,37 @@ pub struct SubscriberRow {
     pub last_seen: chrono::DateTime<chrono::Utc>,
 }
 
-/// Render the owner-only `/subscribers` list (active first).
-pub fn format_subscribers(rows: &[SubscriberRow]) -> String {
+/// `header` and as many `entries` as fit in `max` visible characters, then
+/// how many are left out.
+fn fit_list(header: String, entries: &[String], sep: &str, max: usize) -> String {
+    const MORE_ROOM: usize = 24;
+    let mut out = header;
+    let mut len = html::visible_len(&out);
+    for (i, e) in entries.iter().enumerate() {
+        let add = html::visible_len(sep) + html::visible_len(e);
+        if len + add + MORE_ROOM > max {
+            out.push_str(&format!("{sep}…and {} more", entries.len() - i));
+            return out;
+        }
+        out.push_str(sep);
+        out.push_str(e);
+        len += add;
+    }
+    out
+}
+
+/// Render the owner-only `/subscribers` list (active first) in at most `max`
+/// visible characters.
+pub fn format_subscribers(rows: &[SubscriberRow], max: usize) -> String {
     if rows.is_empty() {
         return "👥 <b>Subscribers</b>\n\nNo subscribers yet.".to_string();
     }
     let active = rows.iter().filter(|r| r.active).count();
-    let mut lines = vec![format!(
+    let header = format!(
         "👥 <b>Subscribers</b> ({active} active / {} total)\n",
         rows.len()
-    )];
+    );
+    let mut lines = Vec::with_capacity(rows.len());
     for r in rows {
         let name = html::escape(
             r.username
@@ -412,7 +436,7 @@ pub fn format_subscribers(rows: &[SubscriberRow]) -> String {
             r.last_seen.format("%Y-%m-%d")
         ));
     }
-    lines.join("\n")
+    fit_list(header, &lines, "\n", max)
 }
 
 /// Three-line summary of one trader: Polymarket standing, then our results.
@@ -440,11 +464,8 @@ pub fn format_traders(traders: &[TraderRow]) -> String {
         return "👥 <b>Followed traders</b>\n\nNo traders followed yet.".to_string();
     }
     let entries: Vec<String> = traders.iter().map(trader_entry).collect();
-    format!(
-        "👥 <b>Followed traders</b> ({})\n\n{}",
-        traders.len(),
-        entries.join("\n\n")
-    )
+    let header = format!("👥 <b>Followed traders</b> ({})", traders.len());
+    fit_list(header, &entries, "\n\n", TELEGRAM_MAX_CHARS)
 }
 
 /// Render the list of traders we copied before.
@@ -453,11 +474,8 @@ pub fn format_past_traders(traders: &[TraderRow]) -> String {
         return "🕓 <b>Previously followed</b>\n\nNobody here.".to_string();
     }
     let entries: Vec<String> = traders.iter().map(trader_entry).collect();
-    format!(
-        "🕓 <b>Previously followed</b> ({})\n\n{}",
-        traders.len(),
-        entries.join("\n\n")
-    )
+    let header = format!("🕓 <b>Previously followed</b> ({})", traders.len());
+    fit_list(header, &entries, "\n\n", TELEGRAM_MAX_CHARS)
 }
 
 /// One resolved model prediction, for Brier scoring.
@@ -592,8 +610,23 @@ mod tests {
     use chrono::Utc;
 
     #[test]
+    fn long_trader_lists_fit_and_say_what_is_left_out() {
+        let row = |_| make_trader_row("a fairly long trader name", 520.0, 400.0, 9, 3, 85.2, 2);
+        let twenty: Vec<TraderRow> = (0..20).map(row).collect();
+        assert_eq!(format_traders(&twenty).matches("With us").count(), 20);
+        let many: Vec<TraderRow> = (0..200).map(row).collect();
+        let out = format_traders(&many);
+        assert!(html::visible_len(&out) <= TELEGRAM_MAX_CHARS);
+        let shown = out.matches("With us").count();
+        assert!(
+            out.ends_with(&format!("…and {} more", 200 - shown)),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn test_format_subscribers_empty_and_counts() {
-        assert!(format_subscribers(&[]).contains("No subscribers"));
+        assert!(format_subscribers(&[], 4096).contains("No subscribers"));
         let rows = vec![
             SubscriberRow {
                 chat_id: "111".into(),
@@ -610,7 +643,7 @@ mod tests {
                 last_seen: Utc::now(),
             },
         ];
-        let out = format_subscribers(&rows);
+        let out = format_subscribers(&rows, 4096);
         assert!(out.contains("1 active / 2 total"));
         assert!(out.contains("alice") && out.contains("<code>111</code>"));
         assert!(out.contains("Bob") && out.contains("inactive"));

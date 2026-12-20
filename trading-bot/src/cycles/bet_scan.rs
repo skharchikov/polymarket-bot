@@ -133,7 +133,8 @@ pub async fn bet_scan_cycle(state: &AppState, seen_headlines: &mut HashSet<Strin
                 }
 
                 match exec.place(pb, &decision.reason, false).await {
-                    Ok(bet_id) => {
+                    Ok(None) => {}
+                    Ok(Some(bet_id)) => {
                         bets_placed.push(format!(
                             "{} {} €{:.2}",
                             strat.label(),

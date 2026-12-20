@@ -39,6 +39,18 @@ fn recipients(owner: &str, subs: &[(String, Option<String>)]) -> Vec<String> {
     out
 }
 
+/// Active subscribers, or none when they cannot be loaded, so the owner is
+/// always served.
+async fn subscribers(portfolio: &PgPortfolio, bot: &str) -> Vec<(String, Option<String>)> {
+    portfolio
+        .telegram_subscribers(bot)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(err = format!("{e:#}"), "Failed to load subscribers");
+            Vec::new()
+        })
+}
+
 /// Send the bet card for `bet_id` to the owner and subscribers, record the
 /// delivered message ids under `(notifier.bot_kind(), kind, bet_id)`, and
 /// return the chats that permanently failed (caller prunes them).
@@ -55,7 +67,7 @@ pub async fn broadcast_bet_alert(
         anyhow::bail!("bet {bet_id} not found for alert");
     };
     let bot = notifier.bot_kind().to_string();
-    let subs = portfolio.telegram_subscribers(&bot).await?;
+    let subs = subscribers(portfolio, &bot).await;
     let live = BetLive {
         yes_price: None,
         account: portfolio.bet_account(&bet, max_signals).await,
@@ -97,17 +109,7 @@ pub async fn deliver_close(
 ) -> Vec<String> {
     let bet_id = r.bet_id;
     let bot = notifier.bot_kind();
-    let subs = portfolio
-        .telegram_subscribers(bot)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(
-                err = format!("{e:#}"),
-                bet_id,
-                "Failed to load subscribers for close"
-            );
-            Vec::new()
-        });
+    let subs = subscribers(portfolio, bot).await;
     let cards = portfolio
         .cards_for(bot, kind, bet_id)
         .await

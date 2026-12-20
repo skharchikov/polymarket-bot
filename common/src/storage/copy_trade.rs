@@ -169,14 +169,18 @@ impl PgPortfolio {
         Ok(())
     }
 
-    /// Mark a trader as inactive so they are excluded from future polls.
-    pub async fn deactivate_trader(&self, wallet: &str) -> Result<()> {
-        sqlx::query("UPDATE followed_traders SET active = FALSE WHERE proxy_wallet = $1")
-            .bind(wallet)
-            .execute(&self.pool)
-            .await
-            .context("deactivate_trader")?;
-        Ok(())
+    /// Stop following a trader, ignoring letter case. `false` when they were
+    /// not followed.
+    pub async fn deactivate_trader(&self, wallet: &str) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE followed_traders SET active = FALSE \
+             WHERE LOWER(proxy_wallet) = LOWER($1) AND active",
+        )
+        .bind(wallet)
+        .execute(&self.pool)
+        .await
+        .context("deactivate_trader")?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// Return `true` if an identical trade (same trader, market, side, price) has
@@ -208,7 +212,8 @@ impl PgPortfolio {
         let row: Option<FollowedTraderRow> = sqlx::query_as(
             "SELECT id, proxy_wallet, username, source, rank, pnl, pnl_month, volume, win_rate, \
                     added_at, last_checked_at, active \
-             FROM followed_traders WHERE LOWER(proxy_wallet) = LOWER($1)",
+             FROM followed_traders WHERE LOWER(proxy_wallet) = LOWER($1) \
+             ORDER BY active DESC LIMIT 1",
         )
         .bind(wallet)
         .fetch_optional(&self.pool)

@@ -105,7 +105,7 @@ pub enum Route {
 }
 
 /// `0x` followed by 40 hex digits.
-fn valid_wallet(w: &str) -> bool {
+pub fn valid_wallet(w: &str) -> bool {
     w.len() == 42 && w.starts_with("0x") && w[2..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 

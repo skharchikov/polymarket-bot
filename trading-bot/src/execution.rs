@@ -181,8 +181,9 @@ impl<'a> BetExecutor<'a> {
     }
 
     /// Log the prediction, insert the bet (debiting bankroll and counters)
-    /// and record bet/bankroll/open-bet metrics. Returns the bet id; once the
-    /// bet is saved, a failed metrics query is only logged.
+    /// and record bet/bankroll/open-bet metrics. Returns the bet id, or `None`
+    /// when the strategy was paused after selection. Once the bet is saved, a
+    /// failed metrics query is only logged.
     ///
     /// `correlation` is the correlation check's reason and `price_move` marks
     /// a bet triggered by a live price move; both are stored for the bet card.
@@ -191,10 +192,15 @@ impl<'a> BetExecutor<'a> {
         pb: &PendingBet<'_>,
         correlation: &str,
         price_move: bool,
-    ) -> Result<i32> {
+    ) -> Result<Option<i32>> {
         let portfolio = &self.state.portfolio;
         let (signal, strat, z) = (pb.signal, pb.strat, &pb.sizing);
         let source = signal.source.as_str();
+
+        if portfolio.is_strategy_paused(&strat.name).await? {
+            tracing::info!(strategy = %strat.name, "Strategy paused, dropping selected bet");
+            return Ok(None);
+        }
 
         // Log prediction for Brier score tracking
         let _ = portfolio
@@ -249,7 +255,7 @@ impl<'a> BetExecutor<'a> {
         if let Err(e) = self.record_balances(&strat.name).await {
             tracing::warn!(err = format!("{e:#}"), bet_id, "Failed to record balances");
         }
-        Ok(bet_id)
+        Ok(Some(bet_id))
     }
 
     async fn record_balances(&self, strategy: &str) -> Result<()> {

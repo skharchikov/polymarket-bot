@@ -6,6 +6,7 @@ use polymarket_common::storage::portfolio::{Bet, BetLive};
 use polymarket_common::telegram::cards;
 use polymarket_common::telegram::html;
 use polymarket_common::telegram::keyboard::{Button, Keyboard};
+use polymarket_common::telegram::notifier::TELEGRAM_MAX_CHARS;
 use polymarket_common::telegram::screen::{Screen, Viewer};
 
 use super::routes::Route;
@@ -294,7 +295,7 @@ pub async fn render(route: &Route, viewer: &Viewer, state: &AppState) -> Result<
                 .list_subscribers(state.notifier.bot_kind())
                 .await?;
             Ok(Screen {
-                text: polymarket_common::format::format_subscribers(&rows),
+                text: polymarket_common::format::format_subscribers(&rows, TELEGRAM_MAX_CHARS),
                 keyboard: Keyboard::new().row(vec![Button::cb("◀ Admin", Route::Admin.to_data())]),
                 footer: false,
             })

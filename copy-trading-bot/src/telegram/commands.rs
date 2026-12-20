@@ -137,7 +137,12 @@ pub async fn handle_tap(
                     .unwrap_or_else(|| short_wallet(wallet).to_string());
                 note = Some(format!("Already following {}", html::escape(&name)));
             }
-            Ok(_) => match follow_trader(state, wallet).await {
+            Ok(past) => match follow_trader(
+                state,
+                past.as_ref().map_or(wallet.as_str(), |t| &t.proxy_wallet),
+            )
+            .await
+            {
                 Ok(msg) => note = Some(msg),
                 Err(e) => {
                     tracing::warn!(err = format!("{e:#}"), "Follow from tap failed");
@@ -153,17 +158,10 @@ pub async fn handle_tap(
             wallet,
             confirm: true,
             ..
-        } => match state.portfolio.get_trader_by_wallet(wallet).await {
-            Ok(Some(t)) if t.active => match unfollow_trader(state, wallet).await {
-                Ok(msg) => note = Some(msg),
-                Err(e) => {
-                    tracing::warn!(err = format!("{e:#}"), "Unfollow from tap failed");
-                    note = Some(format!("{FAILED} — unfollow failed, try again"));
-                }
-            },
-            Ok(_) => note = Some("Not following this trader".to_string()),
+        } => match unfollow_trader(state, wallet).await {
+            Ok(msg) => note = Some(msg),
             Err(e) => {
-                tracing::warn!(err = format!("{e:#}"), "Unfollow lookup failed");
+                tracing::warn!(err = format!("{e:#}"), "Unfollow from tap failed");
                 note = Some(format!("{FAILED} — unfollow failed, try again"));
             }
         },
@@ -248,6 +246,17 @@ async fn known_wallet(state: &AppState, text: &str) -> Option<String> {
     }
 }
 
+/// The trader named in `text`, matching the argument as stored first, so a
+/// row whose wallet is not an address can still be removed.
+async fn wallet_to_unfollow(state: &AppState, text: &str) -> Option<String> {
+    if let Some(arg) = text.split_whitespace().nth(1)
+        && let Ok(Some(t)) = state.portfolio.get_trader_by_wallet(arg).await
+    {
+        return Some(t.proxy_wallet);
+    }
+    known_wallet(state, text).await
+}
+
 /// Dispatch a single Telegram command and return the reply string.
 pub async fn handle_command(cmd: &str, chat_id: &str, full_text: &str, state: &AppState) -> String {
     let portfolio = state.portfolio.as_ref();
@@ -258,7 +267,7 @@ pub async fn handle_command(cmd: &str, chat_id: &str, full_text: &str, state: &A
                 "🔒 Only the bot owner can view subscribers.".to_string()
             } else {
                 match portfolio.list_subscribers(notifier.bot_kind()).await {
-                    Ok(subs) => polymarket_common::format::format_subscribers(&subs),
+                    Ok(subs) => polymarket_common::format::format_subscribers(&subs, usize::MAX),
                     Err(e) => {
                         tracing::warn!(err = format!("{e:#}"), "Failed to load subscribers");
                         "⚠️ Failed to load subscribers".to_string()
@@ -283,7 +292,7 @@ pub async fn handle_command(cmd: &str, chat_id: &str, full_text: &str, state: &A
             if !notifier.is_owner(chat_id) {
                 "🔒 Only the bot owner can unfollow traders.".to_string()
             } else {
-                let Some(wallet) = known_wallet(state, full_text).await else {
+                let Some(wallet) = wallet_to_unfollow(state, full_text).await else {
                     return "Usage: <code>/unfollow &lt;wallet_address&gt;</code>".to_string();
                 };
                 match unfollow_trader(state, &wallet).await {
@@ -375,7 +384,9 @@ pub async fn follow_trader(state: &AppState, wallet: &str) -> anyhow::Result<Str
 ///
 /// Returns an error if the trader cannot be deactivated.
 pub async fn unfollow_trader(state: &AppState, wallet: &str) -> anyhow::Result<String> {
-    state.portfolio.deactivate_trader(wallet).await?;
+    if !state.portfolio.deactivate_trader(wallet).await? {
+        return Ok("Not following this trader".to_string());
+    }
     Ok(format!(
         "✅ Unfollowed <code>{}...</code>",
         html::escape(short_wallet(wallet))

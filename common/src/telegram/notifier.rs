@@ -1,3 +1,4 @@
+use super::html;
 use super::screen::{Screen, Viewer};
 use super::update::{Update, orphan_callback_ids, parse_updates};
 use anyhow::{Context, Result};
@@ -75,7 +76,8 @@ pub struct CardBroadcast {
     pub failed: Vec<String>,
 }
 
-const TELEGRAM_MAX_CHARS: usize = 4096;
+/// Telegram's message limit, counted without markup.
+pub const TELEGRAM_MAX_CHARS: usize = 4096;
 
 /// True when a Telegram error body says the edit changed nothing.
 pub(crate) fn is_not_modified(body: &str) -> bool {
@@ -89,34 +91,15 @@ pub(crate) fn is_not_modified(body: &str) -> bool {
         .unwrap_or_else(|| body.contains("message is not modified"))
 }
 
-/// Card text with its optional footer, truncated (with a trailing `…`) to fit
-/// in 4096 chars.
+/// Card text with its optional footer, truncated (with a trailing `…`) to
+/// Telegram's limit.
 pub(crate) fn card_text(text: &str, footer: bool) -> String {
     let footer = if footer { FOOTER } else { "" };
-    let budget = TELEGRAM_MAX_CHARS - footer.chars().count();
-    if text.chars().count() <= budget {
+    let budget = TELEGRAM_MAX_CHARS - html::visible_len(footer);
+    if html::visible_len(text) <= budget {
         return format!("{text}{footer}");
     }
-    let mut t: String = text.chars().take(budget - 1).collect();
-    // Lines are tag-balanced, so cutting at a newline never leaves an open pair.
-    if let Some(i) = t.rfind('\n') {
-        t.truncate(i);
-    }
-    // Don't leave a dangling tag or entity at the cut.
-    let mut cut = t.len();
-    if let Some(i) = t.rfind('<')
-        && !t[i..].contains('>')
-    {
-        cut = cut.min(i);
-    }
-    if let Some(i) = t.rfind('&')
-        && !t[i..].contains(';')
-    {
-        cut = cut.min(i);
-    }
-    t.truncate(cut);
-    t.push('…');
-    format!("{t}{footer}")
+    format!("{}…{footer}", html::truncate_visible(text, budget - 1))
 }
 
 fn card_body(chat_id: &str, screen: &Screen) -> serde_json::Value {
@@ -130,6 +113,20 @@ fn card_body(chat_id: &str, screen: &Screen) -> serde_json::Value {
         body["reply_markup"] = screen.keyboard.to_reply_markup();
     }
     body
+}
+
+/// Drop the request URL from a network error: it contains the bot token.
+fn redact(e: reqwest::Error) -> reqwest::Error {
+    e.without_url()
+}
+
+/// Telegram refuses an edit that changes nothing; the card is already right.
+fn unchanged_is_ok<T>(r: std::result::Result<T, SendError>) -> std::result::Result<(), SendError> {
+    match r {
+        Ok(_) => Ok(()),
+        Err(SendError::Permanent(b) | SendError::Transient(b)) if is_not_modified(&b) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Telegram sendMessage request body.
@@ -193,7 +190,7 @@ impl TelegramNotifier {
             .json(body)
             .send()
             .await
-            .map_err(|e| SendError::Transient(e.to_string()))?;
+            .map_err(|e| SendError::Transient(redact(e).to_string()))?;
         let ok = resp.status().is_success();
         let text = resp.text().await.unwrap_or_default();
         if !ok {
@@ -248,11 +245,7 @@ impl TelegramNotifier {
     ) -> std::result::Result<(), SendError> {
         let mut body = card_body(chat_id, screen);
         body["message_id"] = serde_json::json!(message_id);
-        match self.post_card("editMessageText", &body).await {
-            Ok(_) => Ok(()),
-            Err(SendError::Permanent(b)) if is_not_modified(&b) => Ok(()),
-            Err(e) => Err(e),
-        }
+        unchanged_is_ok(self.post_card("editMessageText", &body).await)
     }
 
     /// Send a per-viewer card to the owner first, then each subscriber (skipping
@@ -309,6 +302,7 @@ impl TelegramNotifier {
                 })
                 .send()
                 .await
+                .map_err(redact)
                 .context("failed to send telegram message")?;
 
             if !resp.status().is_success() {
@@ -351,6 +345,7 @@ impl TelegramNotifier {
             .multipart(form)
             .send()
             .await
+            .map_err(redact)
             .context("failed to send telegram animation")?;
         if !resp.status().is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -408,7 +403,7 @@ impl TelegramNotifier {
                 updates
             }
             Err(e) => {
-                tracing::debug!(err = format!("{e:#}"), "Telegram poll failed");
+                tracing::debug!(err = format!("{:#}", redact(e)), "Telegram poll failed");
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 vec![]
             }
@@ -636,19 +631,53 @@ mod tests {
 
     #[test]
     fn card_text_cut_inside_tag_leaves_no_unclosed_tag() {
-        let budget = TELEGRAM_MAX_CHARS - FOOTER.chars().count();
+        let budget = TELEGRAM_MAX_CHARS - html::visible_len(FOOTER);
         let text = format!(
             "{}{}",
-            "x".repeat(budget - 1 - 5),
+            "x".repeat(budget - 1 - 6),
             r#"<a href="https://x">link</a>"#.repeat(5)
         );
         let t = card_text(&text, true);
         let body = t.strip_suffix(FOOTER).unwrap();
-        assert!(body.ends_with('…'));
-        assert!(!body.contains('<'), "{body}");
-        let amp = format!("{}&amp;&amp;&amp;", "x".repeat(budget - 1 - 2));
-        let t = card_text(&amp, true);
-        assert!(!t.strip_suffix(FOOTER).unwrap().contains('&'));
+        assert!(body.ends_with("link</a>…"), "{body}");
+        assert_eq!(body.matches("<a ").count(), 1);
+    }
+
+    #[test]
+    fn card_text_keeps_a_list_whose_markup_alone_exceeds_the_limit() {
+        let line = r#"<a href="https://polymarket.com/profile/0x1234567890abcdef1234567890abcdef12345678">name</a>"#;
+        let text = vec![line; 100].join("\n");
+        assert!(text.len() > TELEGRAM_MAX_CHARS);
+        assert_eq!(card_text(&text, false), text);
+    }
+
+    #[test]
+    fn an_edit_that_changes_nothing_succeeds() {
+        let body =
+            r#"{"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}"#;
+        assert!(unchanged_is_ok::<()>(Err(classify_telegram_error(Some(400), body))).is_ok());
+        let other = r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#;
+        assert!(unchanged_is_ok::<()>(Err(classify_telegram_error(Some(400), other))).is_err());
+    }
+
+    #[tokio::test]
+    async fn network_errors_do_not_contain_the_token() {
+        let mut n = TelegramNotifier::new("123:SECRET", "1", BotKind::Copy);
+        n.client = Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+            .build()
+            .unwrap();
+        let errors = [
+            format!("{:#}", n.answer_callback("1", None).await.unwrap_err()),
+            format!("{:#}", n.send_to("1", "hi").await.unwrap_err()),
+            format!(
+                "{:#}",
+                n.send_animation_reply("1", "g", None).await.unwrap_err()
+            ),
+        ];
+        for e in errors {
+            assert!(!e.contains("SECRET"), "{e}");
+        }
     }
 
     #[test]
@@ -679,7 +708,11 @@ mod tests {
     fn card_text_truncates_at_line_boundary() {
         // Vary the offset so the raw cut lands at every position of the line.
         for pad in 0..20 {
-            let text = format!("{}{}", "p".repeat(pad), "<code>x</code> line\n".repeat(400));
+            let text = format!(
+                "{}{}",
+                "p".repeat(pad),
+                "<code>x</code> line\n".repeat(1000)
+            );
             assert!(text.chars().count() > TELEGRAM_MAX_CHARS);
             let t = card_text(&text, true);
             assert_eq!(
@@ -687,7 +720,7 @@ mod tests {
                 t.matches("</code>").count(),
                 "pad {pad}"
             );
-            assert!(t.chars().count() <= TELEGRAM_MAX_CHARS);
+            assert!(html::visible_len(&t) <= TELEGRAM_MAX_CHARS);
             assert!(t.contains("…"));
         }
     }
@@ -704,7 +737,7 @@ mod tests {
     fn card_text_truncates_with_ellipsis_and_footer() {
         let long = "x".repeat(5000);
         let t = card_text(&long, true);
-        assert_eq!(t.chars().count(), 4096);
+        assert_eq!(html::visible_len(&t), 4096);
         assert!(t.ends_with(FOOTER));
         assert!(t.trim_end_matches(FOOTER).ends_with('…'));
         let short = card_text("hi", true);

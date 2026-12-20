@@ -11,10 +11,11 @@ use polymarket_common::storage::portfolio::{Bet, BetLive, Ledger};
 use polymarket_common::telegram::cards;
 use polymarket_common::telegram::html;
 use polymarket_common::telegram::keyboard::{Button, Keyboard};
+use polymarket_common::telegram::notifier::TELEGRAM_MAX_CHARS;
 use polymarket_common::telegram::screen::{Screen, Viewer};
 
 use super::commands::short_wallet;
-use super::routes::{Origin, Route};
+use super::routes::{Origin, Route, valid_wallet};
 use crate::scanner::copy_trader::{LeaderboardDisplay, TraderStats, fetch_trader_stats};
 use crate::scanner::leaderboard_cache::Period;
 use crate::state::AppState;
@@ -484,7 +485,7 @@ pub fn copies_page_keyboard(bets: &[Bet], total: usize, page: usize) -> Keyboard
 /// `👤 name` button opening the copied trader; `◀ Back` there returns to the
 /// bet. `None` for bets that are not copies.
 pub fn trader_button(bet: &Bet, alert: bool) -> Option<Button> {
-    let c = bet.copy_ref.as_ref()?;
+    let c = bet.copy_ref.as_ref().filter(|c| valid_wallet(&c.wallet))?;
     Some(Button::cb(
         format!("👤 {}", truncate(c.name(), 32)),
         Route::Trader {
@@ -520,8 +521,11 @@ pub fn admin_keyboard(subscribers: usize) -> Keyboard {
         .row(vec![home_button()])
 }
 
+/// One button per trader. A stored wallet that is not an address gets none:
+/// Telegram rejects the whole message when callback data is too long.
 fn trader_buttons(rows: &[TraderRow], from: Origin) -> Vec<Button> {
     rows.iter()
+        .filter(|r| valid_wallet(&r.wallet))
         .map(|r| {
             Button::cb(
                 truncate(&r.name, 18),
@@ -590,7 +594,11 @@ fn period_label(p: Period) -> &'static str {
 /// Our open copy bets for `wallet`.
 fn bets_for_wallet(open: Vec<Bet>, wallet: &str) -> Vec<Bet> {
     open.into_iter()
-        .filter(|b| b.copy_ref.as_ref().is_some_and(|c| c.wallet == wallet))
+        .filter(|b| {
+            b.copy_ref
+                .as_ref()
+                .is_some_and(|c| c.wallet.eq_ignore_ascii_case(wallet))
+        })
         .collect()
 }
 
@@ -866,7 +874,7 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
                 .list_subscribers(state.notifier.bot_kind())
                 .await?;
             Ok(Screen {
-                text: format_subscribers(&rows),
+                text: format_subscribers(&rows, TELEGRAM_MAX_CHARS),
                 keyboard: Keyboard::new().row(vec![Button::cb("◀ Admin", Route::Admin.to_data())]),
                 footer: false,
             })
@@ -1011,6 +1019,30 @@ mod tests {
         assert!(unfollow_text("a<b", 1).contains("a&lt;b"));
         assert!(unfollow_text("a", 1).contains("1 open copy stays and still closes"));
         assert!(unfollow_text("a", 2).contains("2 open copies stay and still close"));
+    }
+
+    #[test]
+    fn a_stored_wallet_that_is_not_an_address_gets_no_button() {
+        let row = |wallet: &str| TraderRow {
+            name: "bob".into(),
+            wallet: wallet.into(),
+            wallet_short: String::new(),
+            rank: None,
+            poly_pnl: None,
+            poly_pnl_month: None,
+            bankroll: 0.0,
+            starting_bankroll: 0.0,
+            wins: 0,
+            losses: 0,
+            pnl: 0.0,
+            open: 0,
+        };
+        let good = "0x1234567890abcdef1234567890abcdef12345678";
+        let rows = [
+            row(&format!("https://polymarket.com/profile/{good}")),
+            row(good),
+        ];
+        assert_eq!(trader_buttons(&rows, Origin::Followed).len(), 1);
     }
 
     #[test]

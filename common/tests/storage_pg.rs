@@ -121,3 +121,16 @@ async fn reports_render_from_live_queries() {
     assert!(daily.contains("Total bets: 1\n"), "{daily}");
     assert!(daily.contains("Open: 1 (€10.00 exposed)"), "{daily}");
 }
+
+#[tokio::test]
+#[ignore]
+async fn unfollow_ignores_wallet_case_and_reports_whether_it_did_anything() {
+    let p = fresh_portfolio().await;
+    let stored = "0xAbCdEf7890abcdef1234567890abcdef12345678";
+    p.add_followed_trader(stored, Some("bob"), "manual", None, None, None)
+        .await
+        .unwrap();
+    assert!(p.deactivate_trader(&stored.to_lowercase()).await.unwrap());
+    assert!(p.get_active_traders().await.unwrap().is_empty());
+    assert!(!p.deactivate_trader(stored).await.unwrap());
+}

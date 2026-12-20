@@ -197,7 +197,8 @@ pub async fn alert_loop(
                     }
                 };
                 match exec.place(&pb, correlation, true).await {
-                    Ok(bet_id) => {
+                    Ok(None) => {}
+                    Ok(Some(bet_id)) => {
                         last_ws_bet = std::time::Instant::now();
                         ws_bets_today += 1;
                         state
