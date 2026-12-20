@@ -1,10 +1,26 @@
 use serde_json::{Value, json};
 
+/// Button colour; unstyled buttons use the app's default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Style {
+    /// Green.
+    Success,
+    /// Red.
+    Danger,
+}
+
 /// One inline-keyboard button.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Button {
-    Callback { text: String, data: String },
-    Url { text: String, url: String },
+    Callback {
+        text: String,
+        data: String,
+        style: Option<Style>,
+    },
+    Url {
+        text: String,
+        url: String,
+    },
 }
 
 impl Button {
@@ -12,6 +28,25 @@ impl Button {
         Button::Callback {
             text: text.into(),
             data: data.into(),
+            style: None,
+        }
+    }
+
+    /// A green callback button.
+    pub fn success(text: impl Into<String>, data: impl Into<String>) -> Self {
+        Button::Callback {
+            text: text.into(),
+            data: data.into(),
+            style: Some(Style::Success),
+        }
+    }
+
+    /// A red callback button.
+    pub fn danger(text: impl Into<String>, data: impl Into<String>) -> Self {
+        Button::Callback {
+            text: text.into(),
+            data: data.into(),
+            style: Some(Style::Danger),
         }
     }
 
@@ -24,7 +59,16 @@ impl Button {
 
     fn to_json(&self) -> Value {
         match self {
-            Button::Callback { text, data } => json!({"text": text, "callback_data": data}),
+            Button::Callback { text, data, style } => {
+                let mut v = json!({"text": text, "callback_data": data});
+                if let Some(style) = style {
+                    v["style"] = json!(match style {
+                        Style::Success => "success",
+                        Style::Danger => "danger",
+                    });
+                }
+                v
+            }
             Button::Url { text, url } => json!({"text": text, "url": url}),
         }
     }
@@ -76,6 +120,18 @@ mod tests {
             serde_json::json!({"inline_keyboard":[[
                 {"text":"A","callback_data":"v1:home"},
                 {"text":"P","url":"https://x"}
+            ]]})
+        );
+    }
+
+    #[test]
+    fn coloured_buttons_carry_a_style() {
+        let kb = Keyboard::new().row(vec![Button::success("F", "a"), Button::danger("U", "b")]);
+        assert_eq!(
+            kb.to_reply_markup(),
+            serde_json::json!({"inline_keyboard":[[
+                {"text":"F","callback_data":"a","style":"success"},
+                {"text":"U","callback_data":"b","style":"danger"}
             ]]})
         );
     }

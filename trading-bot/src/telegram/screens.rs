@@ -133,7 +133,7 @@ pub fn admin_keyboard(strategies: &[(&str, bool)], subscribers: usize) -> Keyboa
     let mut kb = Keyboard::new();
     for (name, paused) in strategies {
         let btn = if *paused {
-            Button::cb(
+            Button::success(
                 "▶ Resume",
                 Route::Resume {
                     strategy: name.to_string(),
@@ -141,7 +141,7 @@ pub fn admin_keyboard(strategies: &[(&str, bool)], subscribers: usize) -> Keyboa
                 .to_data(),
             )
         } else {
-            Button::cb(
+            Button::danger(
                 "⏸ Pause",
                 Route::Pause {
                     strategy: name.to_string(),
@@ -162,7 +162,7 @@ pub fn admin_keyboard(strategies: &[(&str, bool)], subscribers: usize) -> Keyboa
 /// Two-button confirm screen keyboard.
 pub fn confirm_keyboard(confirm_data: &str, cancel_data: &str) -> Keyboard {
     Keyboard::new().row(vec![
-        Button::cb("✅ Confirm", confirm_data),
+        Button::danger("✅ Confirm", confirm_data),
         Button::cb("✖ Cancel", cancel_data),
     ])
 }

@@ -15,11 +15,12 @@ use polymarket_common::telegram::screen::{Screen, Viewer};
 
 use super::commands::short_wallet;
 use super::routes::{Origin, Route};
-use crate::scanner::copy_trader::{LeaderboardDisplay, fetch_trader_stats};
+use crate::scanner::copy_trader::{LeaderboardDisplay, TraderStats, fetch_trader_stats};
 use crate::scanner::leaderboard_cache::Period;
 use crate::state::AppState;
 
 pub const PAGE_SIZE: usize = 8;
+const DIGEST_STATS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Past traders listed on one screen.
 const PAST_LIMIT: usize = 20;
 
@@ -159,41 +160,178 @@ pub fn leaderboard_text(
     )
 }
 
-/// The daily digest: the first `top_n` of `rows`, with one small button per
-/// place that opens the trader card.
-pub fn digest_screen(
-    rows: &[LeaderboardDisplay],
-    top_n: usize,
-    followed: &HashSet<String>,
-) -> Screen {
-    let top = &rows[..top_n.min(rows.len())];
-    let places: Vec<Button> = top
-        .iter()
-        .map(|r| {
-            Button::cb(
-                place(r.rank).trim_end_matches('.'),
-                Route::Trader {
-                    wallet: r.wallet.clone(),
-                    from: Origin::Digest,
-                }
-                .to_data(),
-            )
-        })
-        .collect();
-    let mut keyboard = Keyboard::new();
-    for row in places.chunks(5) {
-        keyboard = keyboard.row(row.to_vec());
-    }
-    Screen {
-        text: format!(
-            "📈 <b>Top traders this month</b>\n\n{}",
-            ranked_lines(top, followed)
+/// One trader of the daily digest. `all` is their all-time standing, `ours`
+/// our record with them and whether we follow them now.
+fn digest_text(
+    top: &[LeaderboardDisplay],
+    i: usize,
+    all: Option<&TraderStats>,
+    ours: Option<(&TraderRow, bool)>,
+) -> String {
+    let r = &top[i];
+    let medal = match i {
+        0..=2 => place(i + 1),
+        _ => "🏅".to_string(),
+    };
+    let mut lines = vec![
+        format!(
+            "📈 <b>Top traders this month</b> · {} of {}",
+            i + 1,
+            top.len()
         ),
-        keyboard: keyboard.row(vec![Button::cb(
-            "🏆 Full leaderboard",
-            Route::Leaderboard(Period::Month).to_data(),
-        )]),
+        String::new(),
+        format!("{medal} {}", html::b(&truncate(&r.name, 32))),
+        String::new(),
+        format!("💰 <b>{}</b> profit this month", format_dollars(r.pnl)),
+    ];
+    if let Some(s) = all {
+        let rank = s.rank.map(|n| format!(" · rank #{n}")).unwrap_or_default();
+        lines.push(format!(
+            "🏦 {} profit all time{rank}",
+            format_dollars(s.pnl)
+        ));
+    }
+    lines.push(format!("📊 {} traded this month", format_dollars(r.volume)));
+    lines.push(String::new());
+    match ours {
+        Some((o, followed)) => {
+            lines.push(format!(
+                "🤝 With us {}W/{}L · {} · {} open",
+                o.wins,
+                o.losses,
+                cards::money(o.pnl),
+                o.open
+            ));
+            if followed {
+                lines.push("✓ We copy them now".to_string());
+            }
+        }
+        None => lines.push("👀 We have never copied them".to_string()),
+    }
+    lines.join("\n")
+}
+
+/// Follow/Unfollow (owner), ◀ ▶ through `top`, and the full leaderboard.
+fn digest_keyboard(top: &[LeaderboardDisplay], i: usize, followed: bool, owner: bool) -> Keyboard {
+    let from = Origin::Digest;
+    let wallet = top[i].wallet.clone();
+    let mut kb = Keyboard::new();
+    if owner {
+        let btn = if followed {
+            let confirm = false;
+            let r = Route::Unfollow {
+                wallet: wallet.clone(),
+                from,
+                confirm,
+            };
+            Button::danger("⛔ Unfollow", r.to_data())
+        } else {
+            let r = Route::Follow {
+                wallet: wallet.clone(),
+                from,
+            };
+            let name = truncate(&top[i].name, 24);
+            Button::success(format!("✅ Follow {name}"), r.to_data())
+        };
+        kb = kb.row(vec![btn]);
+    }
+    // Arrows name the wallet, so a reshuffled leaderboard can't open the wrong trader.
+    let go = |label: &str, to: usize| {
+        let r = Route::Trader {
+            wallet: top[to].wallet.clone(),
+            from,
+        };
+        Button::cb(label, r.to_data())
+    };
+    let n = top.len();
+    let mut nav = vec![Button::url(
+        "🔗 Profile",
+        format!("https://polymarket.com/profile/{wallet}"),
+    )];
+    if n > 1 {
+        nav.insert(0, go("◀", (i + n - 1) % n));
+        nav.push(go("▶", (i + 1) % n));
+    }
+    kb.row(nav).row(vec![Button::cb(
+        "🏆 Full leaderboard",
+        Route::Leaderboard(Period::Month).to_data(),
+    )])
+}
+
+/// The daily digest open at trader `i` of `top`.
+///
+/// # Panics
+///
+/// Panics if `i` is out of range.
+pub async fn digest_screen(
+    state: &AppState,
+    top: &[LeaderboardDisplay],
+    i: usize,
+    owner: bool,
+) -> Result<Screen> {
+    let wallet = &top[i].wallet;
+    let stats = tokio::time::timeout(
+        DIGEST_STATS_TIMEOUT,
+        fetch_trader_stats(&state.http, wallet, Period::All.as_api()),
+    );
+    let (all, known) = tokio::join!(stats, state.portfolio.get_trader_by_wallet(wallet));
+    let all = match all {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            tracing::warn!(err = format!("{e:#}"), "Failed to fetch all-time stats");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(%wallet, "All-time stats timed out");
+            None
+        }
+    };
+    let known = known?;
+    let followed = known.as_ref().is_some_and(|t| t.active);
+    let rows = match &known {
+        Some(t) => {
+            let bets = state.portfolio.open_bets().await.unwrap_or_default();
+            state
+                .portfolio
+                .rows_for(std::slice::from_ref(t), &bets)
+                .await
+        }
+        None => Vec::new(),
+    };
+    Ok(Screen {
+        text: digest_text(top, i, all.as_ref(), rows.first().map(|r| (r, followed))),
+        keyboard: digest_keyboard(top, i, followed, owner),
         footer: true,
+    })
+}
+
+/// The traders the digest covers, best month first.
+pub async fn digest_top(state: &AppState) -> Result<Vec<LeaderboardDisplay>> {
+    let rows = state.leaderboard.get(&state.http, Period::Month).await?;
+    Ok(rows.iter().take(state.cfg.digest_top_n).cloned().collect())
+}
+
+/// `wallet`'s digest card, or `None` once they are out of the digest.
+async fn digest_screen_for(
+    state: &AppState,
+    viewer: &Viewer,
+    wallet: &str,
+) -> Result<Option<Screen>> {
+    let top = match digest_top(state).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(err = format!("{e:#}"), "Failed to load the digest");
+            return Ok(None);
+        }
+    };
+    match top
+        .iter()
+        .position(|r| r.wallet.eq_ignore_ascii_case(wallet))
+    {
+        Some(i) => digest_screen(state, &top, i, viewer.is_owner)
+            .await
+            .map(Some),
+        None => Ok(None),
     }
 }
 
@@ -236,7 +374,7 @@ pub fn trader_keyboard(
     let mut kb = Keyboard::new();
     if owner {
         let btn = if followed {
-            Button::cb(
+            Button::danger(
                 "⛔ Unfollow",
                 Route::Unfollow {
                     wallet: wallet_s.clone(),
@@ -246,7 +384,7 @@ pub fn trader_keyboard(
                 .to_data(),
             )
         } else {
-            Button::cb(
+            Button::success(
                 "✅ Follow",
                 Route::Follow {
                     wallet: wallet_s.clone(),
@@ -279,7 +417,7 @@ pub fn trader_keyboard(
 /// Two-button confirm screen keyboard.
 pub fn confirm_keyboard(confirm_data: &str, cancel_data: &str) -> Keyboard {
     Keyboard::new().row(vec![
-        Button::cb("✅ Confirm", confirm_data),
+        Button::danger("✅ Confirm", confirm_data),
         Button::cb("✖ Cancel", cancel_data),
     ])
 }
@@ -420,7 +558,7 @@ pub fn past_traders_keyboard(rows: &[TraderRow]) -> Keyboard {
 }
 
 /// Wallets we follow, lower-cased. Empty (logged) when they cannot be loaded.
-pub async fn followed_wallets(state: &AppState) -> HashSet<String> {
+async fn followed_wallets(state: &AppState) -> HashSet<String> {
     match state.portfolio.get_active_traders().await {
         Ok(t) => t
             .into_iter()
@@ -671,9 +809,11 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
             })
         }
         Route::Digest => {
-            let rows = state.leaderboard.get(&state.http, Period::Month).await?;
-            let followed = followed_wallets(state).await;
-            Ok(digest_screen(&rows, state.cfg.digest_top_n, &followed))
+            let top = digest_top(state).await?;
+            if top.is_empty() {
+                return Ok(home_screen(viewer));
+            }
+            digest_screen(state, &top, 0, viewer.is_owner).await
         }
         Route::Leaderboard(p) => {
             let rows = state.leaderboard.get(&state.http, *p).await?;
@@ -693,7 +833,14 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
             wallet,
             from,
             confirm: true,
-        } => trader_screen(ctx, viewer, wallet, *from).await,
+        } => {
+            if *from == Origin::Digest
+                && let Some(s) = digest_screen_for(state, viewer, wallet).await?
+            {
+                return Ok(s);
+            }
+            trader_screen(ctx, viewer, wallet, *from).await
+        }
         Route::Positions { wallet, from } => positions_screen(ctx, wallet, *from).await,
         Route::Unfollow {
             wallet,
@@ -922,35 +1069,85 @@ mod tests {
         assert!(!leaderboard_text(Period::Month, &rows, &HashSet::new()).contains('✓'));
     }
 
-    #[test]
-    fn digest_has_one_line_and_one_small_button_per_trader() {
-        let row = |rank| LeaderboardDisplay {
-            rank,
-            name: format!("t{rank}"),
-            pnl: 1500.0,
-            volume: 2000.0,
+    fn digest_rows(n: usize) -> Vec<LeaderboardDisplay> {
+        (1..=n)
+            .map(|rank| LeaderboardDisplay {
+                rank,
+                name: format!("t<{rank}"),
+                pnl: 1500.0,
+                volume: 2_000_000.0,
+                wallet: format!("0x{rank:040}"),
+            })
+            .collect()
+    }
+
+    fn trader_row() -> TraderRow {
+        TraderRow {
+            name: "a".into(),
             wallet: W.into(),
+            wallet_short: "0x123456".into(),
+            rank: None,
+            poly_pnl: None,
+            poly_pnl_month: None,
+            bankroll: 1000.0,
+            starting_bankroll: 1000.0,
+            wins: 9,
+            losses: 8,
+            pnl: -6.85,
+            open: 2,
+        }
+    }
+
+    #[test]
+    fn digest_text_describes_one_trader() {
+        let top = digest_rows(5);
+        let all = TraderStats {
+            rank: Some(27),
+            pnl: 512_000.0,
+            volume: 1.0,
+            username: None,
         };
-        let rows: Vec<_> = (1..=10).map(row).collect();
-        let s = digest_screen(&rows, 5, &HashSet::new());
-        assert_eq!(
-            texts(&s.keyboard),
-            ["🥇", "🥈", "🥉", "4", "5", "🏆 Full leaderboard"]
-        );
-        assert_eq!(s.keyboard.rows.len(), 2);
-        assert_eq!(datas(&s.keyboard)[0], format!("v1:tr:{W}:g"));
+        let t = digest_text(&top, 1, Some(&all), None);
+        for want in [
+            "· 2 of 5\n\n🥈 <b>t&lt;2</b>\n",
+            "💰 <b>$2K</b> profit this month\n🏦 $512K profit all time · rank #27\n📊 $2.0M traded",
+            "👀 We have never copied them",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in\n{t}");
+        }
+        assert!(!t.contains("t&lt;1"));
+
+        let row = trader_row();
+        let t = digest_text(&top, 4, None, Some((&row, true)));
+        assert!(t.contains("🏅 <b>t&lt;5</b>"), "{t}");
+        assert!(!t.contains("all time"), "{t}");
         assert!(
-            s.text.contains("\n4. <b>t4</b> · $2K · vol $2K\n"),
-            "{}",
-            s.text
+            t.ends_with("🤝 With us 9W/8L · −€6.85 · 2 open\n✓ We copy them now"),
+            "{t}"
         );
-        assert!(!s.text.contains("t6") && !s.text.contains("/follow"));
-        assert!(s.footer);
-        assert!(
-            digest_screen(&[], 5, &HashSet::new())
-                .text
-                .contains("No data")
-        );
+        assert!(!digest_text(&top, 4, None, Some((&row, false))).contains('✓'));
+    }
+
+    #[test]
+    fn digest_arrows_wrap_around() {
+        let top = digest_rows(3);
+        let kb = digest_keyboard(&top, 0, false, false);
+        let d = datas(&kb);
+        assert_eq!(d[0], format!("v1:tr:{}:g", top[2].wallet));
+        assert_eq!(d[1], format!("v1:tr:{}:g", top[1].wallet));
+        let last = datas(&digest_keyboard(&top, 2, false, false));
+        assert_eq!(last[1], format!("v1:tr:{}:g", top[0].wallet));
+        let only = texts(&digest_keyboard(&top[..1], 0, false, false));
+        assert_eq!(only, ["🔗 Profile", "🏆 Full leaderboard"]);
+    }
+
+    #[test]
+    fn digest_follow_button_is_owner_only_and_matches_state() {
+        let top = digest_rows(2);
+        let first = |followed, owner| texts(&digest_keyboard(&top, 0, followed, owner))[0].clone();
+        assert_eq!(first(false, true), "✅ Follow t<1");
+        assert_eq!(first(true, true), "⛔ Unfollow");
+        assert_eq!(first(false, false), "◀");
     }
 
     #[test]

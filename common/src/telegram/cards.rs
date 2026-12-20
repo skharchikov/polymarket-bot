@@ -594,7 +594,7 @@ mod tests {
             .iter()
             .flatten()
             .filter_map(|b| match b {
-                Button::Callback { text, data } => Some((text.clone(), data.clone())),
+                Button::Callback { text, data, .. } => Some((text.clone(), data.clone())),
                 _ => None,
             })
             .collect()
