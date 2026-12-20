@@ -10,6 +10,7 @@ use crate::cycles;
 use crate::scanner::ws::{ActivityAlert, MarketWatcher};
 use crate::state::{AppState, ScanStats};
 use crate::strategy::StrategyProfile;
+use crate::telegram::commands::Command;
 use crate::telegram::notifier::{BotKind, TelegramNotifier};
 use polymarket_common::metrics;
 use polymarket_common::polymarket::PolymarketClient;
@@ -36,14 +37,7 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
     runtime::publish_profile(
         &notifier,
         &BotProfile {
-            commands: &[
-                ("start", "Main menu"),
-                ("stats", "Portfolio statistics"),
-                ("open", "Open positions"),
-                ("brier", "Model calibration (Brier)"),
-                ("health", "Bot health"),
-                ("help", "Help"),
-            ],
+            commands: &Command::menu(),
             owner_commands: &[],
             description: "Polymarket signals from an ML model, with live results.",
             short_description: "Polymarket ML signals & results",

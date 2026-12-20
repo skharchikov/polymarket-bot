@@ -1,5 +1,6 @@
 pub mod callback;
 pub mod cards;
+pub mod command;
 pub mod delivery;
 pub mod html;
 pub mod keyboard;

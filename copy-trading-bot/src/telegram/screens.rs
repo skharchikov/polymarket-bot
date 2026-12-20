@@ -14,7 +14,7 @@ use polymarket_common::telegram::keyboard::{Button, Keyboard};
 use polymarket_common::telegram::notifier::TELEGRAM_MAX_CHARS;
 use polymarket_common::telegram::screen::{Screen, Viewer};
 
-use super::commands::short_wallet;
+use super::commands::{Command, short_wallet};
 use super::routes::{Origin, Route, valid_wallet};
 use crate::scanner::copy_trader::{LeaderboardDisplay, TraderStats, fetch_trader_stats};
 use crate::scanner::leaderboard_cache::Period;
@@ -67,8 +67,10 @@ pub fn home_keyboard(viewer: &Viewer) -> Keyboard {
 
 pub fn home_screen(viewer: &Viewer) -> Screen {
     Screen {
-        text: "👋 <b>Polymarket Copy Trading Bot</b>\n\nPick a section below, or use /stats, /copy, /traders, /leaderboard."
-            .to_string(),
+        text: format!(
+            "👋 <b>Polymarket Copy Trading Bot</b>\n\nPick a section below, or use {}.",
+            Command::shortcuts()
+        ),
         keyboard: home_keyboard(viewer),
         footer: false,
     }

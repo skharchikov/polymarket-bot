@@ -7,19 +7,78 @@ use crate::scanner::copy_trader::{fetch_trader_stats, fetch_trader_username};
 use crate::scanner::leaderboard_cache::Period;
 use crate::state::AppState;
 use polymarket_common::runtime;
+use polymarket_common::telegram::command;
 use polymarket_common::telegram::html;
 use polymarket_common::telegram::screen::Viewer;
 use polymarket_common::telegram::update::Update;
+use strum::{EnumIter, EnumMessage, EnumString, IntoEnumIterator, IntoStaticStr};
 
-/// Map a typed command to the screen it opens; `None` for commands that stay text.
-pub fn command_route(cmd: &str) -> Option<Route> {
-    match cmd {
-        "start" | "help" => Some(Route::Home),
-        "stats" => Some(Route::Stats),
-        "copy" => Some(Route::Copies { page: 0 }),
-        "traders" => Some(Route::Traders),
-        "leaderboard" => Some(Route::Leaderboard(Period::Day)),
-        _ => None,
+/// Every command the bot answers, in menu order; the message is its menu description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, EnumMessage, EnumString, IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
+pub enum Command {
+    #[strum(message = "Main menu")]
+    Start,
+    #[strum(message = "Portfolio statistics")]
+    Stats,
+    #[strum(message = "Copied positions")]
+    Copy,
+    #[strum(message = "Followed traders")]
+    Traders,
+    #[strum(message = "Top traders")]
+    Leaderboard,
+    #[strum(message = "Help")]
+    Help,
+    #[strum(message = "Follow a trader (owner)")]
+    Follow,
+    #[strum(message = "Unfollow a trader (owner)")]
+    Unfollow,
+    #[strum(message = "List subscribers (owner)")]
+    Subscribers,
+}
+
+/// How a command is answered: with a screen, or with text for the owner.
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Open(Route),
+    Follow,
+    Unfollow,
+    Subscribers,
+}
+
+impl Command {
+    fn action(self) -> Action {
+        match self {
+            Self::Start | Self::Help => Action::Open(Route::Home),
+            Self::Stats => Action::Open(Route::Stats),
+            Self::Copy => Action::Open(Route::Copies { page: 0 }),
+            Self::Traders => Action::Open(Route::Traders),
+            Self::Leaderboard => Action::Open(Route::Leaderboard(Period::Day)),
+            Self::Follow => Action::Follow,
+            Self::Unfollow => Action::Unfollow,
+            Self::Subscribers => Action::Subscribers,
+        }
+    }
+
+    fn is_owner_only(self) -> bool {
+        !matches!(self.action(), Action::Open(_))
+    }
+
+    /// Entries for Telegram's `/` menu that everyone sees.
+    pub fn menu() -> Vec<(&'static str, &'static str)> {
+        command::menu(Self::iter().filter(|c| !c.is_owner_only()))
+    }
+
+    /// Extra `/` menu entries for the owner's chat.
+    pub fn owner_menu() -> Vec<(&'static str, &'static str)> {
+        command::menu(Self::iter().filter(|c| c.is_owner_only()))
+    }
+
+    /// `"/stats, /copy, …"`: the public commands that lead away from the home screen.
+    pub fn shortcuts() -> String {
+        command::slash_list(
+            Self::iter().filter(|c| !c.is_owner_only() && c.action() != Action::Open(Route::Home)),
+        )
     }
 }
 
@@ -60,17 +119,21 @@ pub async fn handle_update(state: &AppState, update: Update) {
         Update::Command {
             chat_id, cmd, text, ..
         } => {
-            if let Some(route) = command_route(&cmd) {
-                let viewer = Viewer {
-                    is_owner: state.notifier.is_owner(&chat_id),
-                    chat_id: chat_id.clone(),
-                };
-                let screen = render(&route, &viewer, &ScreenCtx { state }).await;
-                runtime::reply_screen(&state.notifier, &chat_id, screen).await;
-            } else {
-                let reply = handle_command(&cmd, &chat_id, &text, state).await;
-                runtime::reply_text(&state.notifier, &chat_id, &reply).await;
-            }
+            let reply = match cmd.parse::<Command>().map(Command::action) {
+                Ok(Action::Open(route)) => {
+                    let viewer = Viewer {
+                        is_owner: state.notifier.is_owner(&chat_id),
+                        chat_id: chat_id.clone(),
+                    };
+                    let screen = render(&route, &viewer, &ScreenCtx { state }).await;
+                    return runtime::reply_screen(&state.notifier, &chat_id, screen).await;
+                }
+                Ok(Action::Follow) => follow_reply(state, &chat_id, &text).await,
+                Ok(Action::Unfollow) => unfollow_reply(state, &chat_id, &text).await,
+                Ok(Action::Subscribers) => subscribers_reply(state, &chat_id).await,
+                Err(_) => format!("❓ Unknown command: /{}\nTry /help", html::escape(&cmd)),
+            };
+            runtime::reply_text(&state.notifier, &chat_id, &reply).await;
         }
         Update::Text {
             chat_id,
@@ -258,53 +321,43 @@ async fn wallet_to_unfollow(state: &AppState, text: &str) -> Option<String> {
     known_wallet(state, text).await
 }
 
-/// Dispatch a single Telegram command and return the reply string.
-pub async fn handle_command(cmd: &str, chat_id: &str, full_text: &str, state: &AppState) -> String {
-    let portfolio = state.portfolio.as_ref();
+async fn subscribers_reply(state: &AppState, chat_id: &str) -> String {
     let notifier = state.notifier.as_ref();
-    match cmd {
-        "subscribers" => {
-            if !notifier.is_owner(chat_id) {
-                "🔒 Only the bot owner can view subscribers.".to_string()
-            } else {
-                match portfolio.list_subscribers(notifier.bot_kind()).await {
-                    Ok(subs) => polymarket_common::format::format_subscribers(&subs, usize::MAX),
-                    Err(e) => {
-                        tracing::warn!(err = format!("{e:#}"), "Failed to load subscribers");
-                        "⚠️ Failed to load subscribers".to_string()
-                    }
-                }
-            }
+    if !notifier.is_owner(chat_id) {
+        return "🔒 Only the bot owner can view subscribers.".to_string();
+    }
+    match state.portfolio.list_subscribers(notifier.bot_kind()).await {
+        Ok(subs) => polymarket_common::format::format_subscribers(&subs, usize::MAX),
+        Err(e) => {
+            tracing::warn!(err = format!("{e:#}"), "Failed to load subscribers");
+            "⚠️ Failed to load subscribers".to_string()
         }
-        "follow" => {
-            if !notifier.is_owner(chat_id) {
-                "🔒 Only the bot owner can follow traders.".to_string()
-            } else {
-                let Some(wallet) = known_wallet(state, full_text).await else {
-                    return "Usage: <code>/follow &lt;wallet_address&gt;</code>\n\nTip: browse /leaderboard and tap a trader to follow.".to_string();
-                };
-                match follow_trader(state, &wallet).await {
-                    Ok(msg) => msg,
-                    Err(e) => format!("⚠️ Failed to follow: {}", html::escape(&e.to_string())),
-                }
-            }
-        }
-        "unfollow" => {
-            if !notifier.is_owner(chat_id) {
-                "🔒 Only the bot owner can unfollow traders.".to_string()
-            } else {
-                let Some(wallet) = wallet_to_unfollow(state, full_text).await else {
-                    return "Usage: <code>/unfollow &lt;wallet_address&gt;</code>".to_string();
-                };
-                match unfollow_trader(state, &wallet).await {
-                    Ok(msg) => msg,
-                    Err(e) => {
-                        format!("⚠️ Failed to unfollow: {}", html::escape(&e.to_string()))
-                    }
-                }
-            }
-        }
-        _ => format!("❓ Unknown command: /{}\nTry /help", html::escape(cmd)),
+    }
+}
+
+async fn follow_reply(state: &AppState, chat_id: &str, text: &str) -> String {
+    if !state.notifier.is_owner(chat_id) {
+        return "🔒 Only the bot owner can follow traders.".to_string();
+    }
+    let Some(wallet) = known_wallet(state, text).await else {
+        return "Usage: <code>/follow &lt;wallet_address&gt;</code>\n\nTip: browse /leaderboard and tap a trader to follow.".to_string();
+    };
+    match follow_trader(state, &wallet).await {
+        Ok(msg) => msg,
+        Err(e) => format!("⚠️ Failed to follow: {}", html::escape(&e.to_string())),
+    }
+}
+
+async fn unfollow_reply(state: &AppState, chat_id: &str, text: &str) -> String {
+    if !state.notifier.is_owner(chat_id) {
+        return "🔒 Only the bot owner can unfollow traders.".to_string();
+    }
+    let Some(wallet) = wallet_to_unfollow(state, text).await else {
+        return "Usage: <code>/unfollow &lt;wallet_address&gt;</code>".to_string();
+    };
+    match unfollow_trader(state, &wallet).await {
+        Ok(msg) => msg,
+        Err(e) => format!("⚠️ Failed to unfollow: {}", html::escape(&e.to_string())),
     }
 }
 
@@ -429,19 +482,50 @@ mod tests {
     }
 
     #[test]
-    fn commands_map_to_routes() {
-        assert_eq!(command_route("start"), Some(Route::Home));
-        assert_eq!(command_route("help"), Some(Route::Home));
-        assert_eq!(command_route("stats"), Some(Route::Stats));
-        assert_eq!(command_route("copy"), Some(Route::Copies { page: 0 }));
-        assert_eq!(command_route("traders"), Some(Route::Traders));
+    fn commands_map_to_actions() {
+        let action = |cmd: &str| cmd.parse::<Command>().ok().map(Command::action);
+        let open = |route| Some(Action::Open(route));
+        assert_eq!(action("start"), open(Route::Home));
+        assert_eq!(action("help"), open(Route::Home));
+        assert_eq!(action("stats"), open(Route::Stats));
+        assert_eq!(action("copy"), open(Route::Copies { page: 0 }));
+        assert_eq!(action("traders"), open(Route::Traders));
+        assert_eq!(action("leaderboard"), open(Route::Leaderboard(Period::Day)));
+        assert_eq!(action("follow"), Some(Action::Follow));
+        assert_eq!(action("unfollow"), Some(Action::Unfollow));
+        assert_eq!(action("subscribers"), Some(Action::Subscribers));
+        assert_eq!(action("nope"), None);
+    }
+
+    #[test]
+    fn menus_split_public_and_owner_commands() {
         assert_eq!(
-            command_route("leaderboard"),
-            Some(Route::Leaderboard(Period::Day))
+            Command::menu(),
+            [
+                ("start", "Main menu"),
+                ("stats", "Portfolio statistics"),
+                ("copy", "Copied positions"),
+                ("traders", "Followed traders"),
+                ("leaderboard", "Top traders"),
+                ("help", "Help"),
+            ]
         );
-        assert_eq!(command_route("follow"), None);
-        assert_eq!(command_route("unfollow"), None);
-        assert_eq!(command_route("subscribers"), None);
+        assert_eq!(
+            Command::owner_menu(),
+            [
+                ("follow", "Follow a trader (owner)"),
+                ("unfollow", "Unfollow a trader (owner)"),
+                ("subscribers", "List subscribers (owner)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn shortcuts_skip_home_and_owner_commands() {
+        assert_eq!(
+            Command::shortcuts(),
+            "/stats, /copy, /traders, /leaderboard"
+        );
     }
 
     #[test]

@@ -24,6 +24,7 @@ mimalloc = "0.1"
 rig-core = { version = "0.36", features = ["all"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 rustls = { version = "0.23", features = ["ring"] }
+strum = { version = "0.28", features = ["derive"] }
 
 [profile.release]
 opt-level = 3

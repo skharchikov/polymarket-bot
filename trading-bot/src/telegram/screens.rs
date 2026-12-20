@@ -9,6 +9,7 @@ use polymarket_common::telegram::keyboard::{Button, Keyboard};
 use polymarket_common::telegram::notifier::TELEGRAM_MAX_CHARS;
 use polymarket_common::telegram::screen::{Screen, Viewer};
 
+use super::commands::Command;
 use super::routes::Route;
 use crate::state::AppState;
 
@@ -51,8 +52,10 @@ pub fn home_keyboard(viewer: &Viewer) -> Keyboard {
 
 pub fn home_screen(viewer: &Viewer) -> Screen {
     Screen {
-        text: "👋 <b>Polymarket Signal Bot</b>\n\nPick a section below, or use /stats, /open, /brier, /health."
-            .to_string(),
+        text: format!(
+            "👋 <b>Polymarket Signal Bot</b>\n\nPick a section below, or use {}.",
+            Command::shortcuts()
+        ),
         keyboard: home_keyboard(viewer),
         footer: false,
     }
