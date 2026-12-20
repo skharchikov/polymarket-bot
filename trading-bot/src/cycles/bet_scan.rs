@@ -164,7 +164,7 @@ pub async fn bet_scan_cycle(state: &AppState, seen_headlines: &mut HashSet<Strin
                              💸 *Bet: {side}*\n\
                              💵 Stake: `€{cost:.2}` ({shares:.1} shares @ `{price:.1}¢`)\n\
                              🏷 Fees: `€{fee:.2}` (slippage + trading)\n\
-                             💰 Strategy bankroll: `€{bankroll:.2}`\n\
+                             💰 Strategy bankroll: `{bankroll}`\n\
                              📊 Open bets: {open} | Strategy signals: {today}/{max}\n\
                              ✅ _Correlation: {corr_reason}_",
                             label = strat.label(),
@@ -176,9 +176,9 @@ pub async fn bet_scan_cycle(state: &AppState, seen_headlines: &mut HashSet<Strin
                             shares = pb.sizing.shares,
                             price = pb.sizing.slipped_price * 100.0,
                             fee = pb.sizing.fee,
-                            bankroll = placed.strat_bankroll,
-                            open = placed.open_count,
-                            today = placed.strat_signals_today,
+                            bankroll = placed.bankroll_text(),
+                            open = placed.open_text(),
+                            today = placed.signals_today_text(),
                             max = strat.max_signals_per_day,
                             corr_reason = decision.reason,
                         );

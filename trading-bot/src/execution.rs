@@ -81,10 +81,48 @@ pub struct PendingBet<'a> {
 }
 
 /// Portfolio state right after a placement, for notifications.
+/// A value is `None` when its query failed; the bet is saved regardless.
+#[derive(Debug, PartialEq)]
 pub struct Placed {
-    pub strat_bankroll: f64,
-    pub open_count: usize,
-    pub strat_signals_today: usize,
+    pub strat_bankroll: Option<f64>,
+    pub open_count: Option<usize>,
+    pub strat_signals_today: Option<usize>,
+}
+
+impl Placed {
+    fn from_reads(
+        strat_bankroll: Result<f64>,
+        open_count: Result<usize>,
+        strat_signals_today: Result<usize>,
+    ) -> Self {
+        Self {
+            strat_bankroll: ok_or_warn("strategy bankroll", strat_bankroll),
+            open_count: ok_or_warn("open bets", open_count),
+            strat_signals_today: ok_or_warn("strategy signals today", strat_signals_today),
+        }
+    }
+
+    pub fn bankroll_text(&self) -> String {
+        self.strat_bankroll
+            .map_or_else(|| "unknown".into(), |b| format!("€{b:.2}"))
+    }
+
+    pub fn open_text(&self) -> String {
+        count_text(self.open_count)
+    }
+
+    pub fn signals_today_text(&self) -> String {
+        count_text(self.strat_signals_today)
+    }
+}
+
+fn ok_or_warn<T>(what: &str, read: Result<T>) -> Option<T> {
+    read.inspect_err(|e| tracing::warn!(what, err = format!("{e:#}"), "Read after bet failed"))
+        .ok()
+}
+
+fn count_text(n: Option<usize>) -> String {
+    n.map_or_else(|| "?".into(), |n| n.to_string())
 }
 
 pub struct BetExecutor<'a> {
@@ -184,7 +222,7 @@ impl<'a> BetExecutor<'a> {
     }
 
     /// Log the prediction, insert the bet (debiting bankroll and counters)
-    /// and record bet/bankroll/open-bet metrics.
+    /// and record bet/bankroll/open-bet metrics. `Err` means no bet was saved.
     pub async fn place(&self, pb: &PendingBet<'_>) -> Result<Placed> {
         let portfolio = &self.state.portfolio;
         let (signal, strat, z) = (pb.signal, pb.strat, &pb.sizing);
@@ -230,26 +268,28 @@ impl<'a> BetExecutor<'a> {
             })
             .await?;
 
-        let strat_bankroll = portfolio.strategy_bankroll(&strat.name).await?;
-        let open_count = portfolio.open_bets().await?.len();
-        let strat_signals_today = portfolio.strategy_signals_today(&strat.name).await?;
         metrics::record_bet(&strat.name, source, z.bet_amount);
-        metrics::record_bankroll(&strat.name, strat_bankroll);
-        metrics::record_open_bets(open_count as u64);
+        let placed = Placed::from_reads(
+            portfolio.strategy_bankroll(&strat.name).await,
+            portfolio.open_bets().await.map(|b| b.len()),
+            portfolio.strategy_signals_today(&strat.name).await,
+        );
+        if let Some(bankroll) = placed.strat_bankroll {
+            metrics::record_bankroll(&strat.name, bankroll);
+        }
+        if let Some(open) = placed.open_count {
+            metrics::record_open_bets(open as u64);
+        }
         tracing::info!(
             strategy = %strat.name,
             market = %signal.question,
             side = %signal.side,
             cost = format_args!("€{:.2}", z.bet_amount),
             edge = format_args!("+{:.1}%", signal.edge * 100.0),
-            bankroll = format_args!("€{strat_bankroll:.2}"),
+            bankroll = %placed.bankroll_text(),
             "Bet placed"
         );
-        Ok(Placed {
-            strat_bankroll,
-            open_count,
-            strat_signals_today,
-        })
+        Ok(placed)
     }
 }
 
@@ -295,6 +335,33 @@ mod tests {
             max_signals_per_day: 10,
             min_bet,
         }
+    }
+
+    #[test]
+    fn placed_keeps_the_reads_that_succeeded() {
+        let placed = Placed::from_reads(Err(anyhow::anyhow!("db down")), Ok(3), Ok(2));
+        assert_eq!(
+            placed,
+            Placed {
+                strat_bankroll: None,
+                open_count: Some(3),
+                strat_signals_today: Some(2),
+            }
+        );
+    }
+
+    #[test]
+    fn placed_texts_show_missing_values_as_unknown() {
+        let known = Placed::from_reads(Ok(12.5), Ok(3), Ok(2));
+        assert_eq!(known.bankroll_text(), "€12.50");
+        assert_eq!(known.open_text(), "3");
+        assert_eq!(known.signals_today_text(), "2");
+
+        let failed = || Err(anyhow::anyhow!("db down"));
+        let missing = Placed::from_reads(Err(anyhow::anyhow!("db down")), failed(), failed());
+        assert_eq!(missing.bankroll_text(), "unknown");
+        assert_eq!(missing.open_text(), "?");
+        assert_eq!(missing.signals_today_text(), "?");
     }
 
     const COSTS: TradeCosts = TradeCosts {

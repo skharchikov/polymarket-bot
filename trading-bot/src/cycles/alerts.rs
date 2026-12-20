@@ -184,7 +184,7 @@ pub async fn alert_loop(
                             "⚡ *WS-Triggered Bet* ({label} {strat_name})\n\
                              {signal_msg}\n\n\
                              💸 Bet: *{side}* `€{cost:.2}` ({shares:.1} shares @ `{price:.1}¢`)\n\
-                             💰 Strategy bankroll: `€{bankroll:.2}`\n\
+                             💰 Strategy bankroll: `{bankroll}`\n\
                              ✅ _Correlation: {corr_reason}_",
                             label = pb.strat.label(),
                             strat_name = pb.strat.name,
@@ -193,7 +193,7 @@ pub async fn alert_loop(
                             cost = pb.sizing.bet_amount,
                             shares = pb.sizing.shares,
                             price = pb.sizing.slipped_price * 100.0,
-                            bankroll = placed.strat_bankroll,
+                            bankroll = placed.bankroll_text(),
                             corr_reason = corr_reason,
                         );
                         state.broadcaster.broadcast(&msg).await;
