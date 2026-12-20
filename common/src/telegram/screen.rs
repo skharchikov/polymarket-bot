@@ -5,6 +5,8 @@ use super::keyboard::Keyboard;
 pub struct Screen {
     pub text: String,
     pub keyboard: Keyboard,
+    /// Append the "not financial advice" line.
+    pub footer: bool,
 }
 
 /// Who a screen is rendered for.
@@ -23,6 +25,7 @@ mod tests {
         let s = Screen {
             text: "t".into(),
             keyboard: Keyboard::new(),
+            footer: false,
         };
         let v = Viewer {
             chat_id: "1".into(),

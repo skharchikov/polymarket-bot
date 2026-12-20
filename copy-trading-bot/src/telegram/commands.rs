@@ -1,6 +1,6 @@
 //! Telegram command dispatch for the copy-trading bot.
 
-use super::routes::Route;
+use super::routes::{Origin, Route, find_wallet};
 use super::screens::{BetMissing, ScreenCtx, render};
 use crate::cycles::copy_trade::COPY_TRADER_STARTING_BANKROLL;
 use crate::scanner::copy_trader::{fetch_trader_stats, fetch_trader_username};
@@ -68,6 +68,20 @@ pub async fn handle_tap(
     let is_owner = notifier.is_owner_tap(chat_id, from_id);
     if let Err(msg) = gate(&route, is_owner) {
         return toast(notifier, callback_id, Some(msg)).await;
+    }
+    if route == Route::FollowPrompt {
+        toast(notifier, callback_id, None).await;
+        if let Err(e) = notifier
+            .send_prompt(
+                chat_id,
+                "Send me the trader's wallet address or Polymarket profile link.",
+                "0x…",
+            )
+            .await
+        {
+            tracing::warn!(err = %e, "Failed to send the wallet prompt");
+        }
+        return;
     }
     // Follow / unfollow hit the network and the DB, so answer the tap first
     // (a late answer shows a spinner then "query is too old"); the outcome is
@@ -153,6 +167,65 @@ pub async fn handle_tap(
     }
 }
 
+/// Handle a plain text message: a wallet address from the owner opens that
+/// trader's card. Anyone else's text is ignored.
+pub async fn handle_text(
+    state: &AppState,
+    chat_id: &str,
+    from_id: &str,
+    text: &str,
+    is_reply: bool,
+) {
+    let notifier = state.notifier.as_ref();
+    if !notifier.is_owner_tap(chat_id, from_id) {
+        return;
+    }
+    let Some(wallet) = known_wallet(state, text).await else {
+        if is_reply {
+            let msg = "I couldn't find a wallet address in that. It starts with <code>0x</code> and has 40 more characters.";
+            if let Err(e) = notifier.send_to(chat_id, msg).await {
+                tracing::warn!(err = format!("{e:#}"), "Failed to reply to text");
+            }
+        }
+        return;
+    };
+    let viewer = Viewer {
+        chat_id: chat_id.to_string(),
+        is_owner: true,
+    };
+    let route = Route::Trader {
+        wallet,
+        from: Origin::Followed,
+    };
+    let sent = match render(&route, &viewer, &ScreenCtx { state }).await {
+        Ok(screen) => notifier
+            .send_card(chat_id, &screen, None)
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::from),
+        Err(e) => {
+            let _ = notifier.send_to(chat_id, FAILED).await;
+            Err(e)
+        }
+    };
+    if let Err(e) = sent {
+        tracing::warn!(err = format!("{e:#}"), "Failed to open trader from text");
+    }
+}
+
+/// The wallet in `text`, spelled the way it is stored when we know the trader.
+async fn known_wallet(state: &AppState, text: &str) -> Option<String> {
+    let wallet = find_wallet(text)?;
+    match state.portfolio.get_trader_by_wallet(&wallet).await {
+        Ok(Some(t)) => Some(t.proxy_wallet),
+        Ok(None) => Some(wallet),
+        Err(e) => {
+            tracing::warn!(err = format!("{e:#}"), "Wallet lookup failed");
+            Some(wallet)
+        }
+    }
+}
+
 /// Dispatch a single Telegram command and return the reply string.
 pub async fn handle_command(cmd: &str, chat_id: &str, full_text: &str, state: &AppState) -> String {
     let portfolio = state.portfolio.as_ref();
@@ -175,14 +248,12 @@ pub async fn handle_command(cmd: &str, chat_id: &str, full_text: &str, state: &A
             if !notifier.is_owner(chat_id) {
                 "🔒 Only the bot owner can follow traders.".to_string()
             } else {
-                let arg = full_text.split_whitespace().nth(1).unwrap_or("");
-                if arg.is_empty() {
-                    "Usage: <code>/follow &lt;wallet_address&gt;</code>\n\nTip: browse /leaderboard and tap a trader to follow.".to_string()
-                } else {
-                    match follow_trader(state, arg).await {
-                        Ok(msg) => msg,
-                        Err(e) => format!("⚠️ Failed to follow: {}", html::escape(&e.to_string())),
-                    }
+                let Some(wallet) = known_wallet(state, full_text).await else {
+                    return "Usage: <code>/follow &lt;wallet_address&gt;</code>\n\nTip: browse /leaderboard and tap a trader to follow.".to_string();
+                };
+                match follow_trader(state, &wallet).await {
+                    Ok(msg) => msg,
+                    Err(e) => format!("⚠️ Failed to follow: {}", html::escape(&e.to_string())),
                 }
             }
         }
@@ -190,15 +261,13 @@ pub async fn handle_command(cmd: &str, chat_id: &str, full_text: &str, state: &A
             if !notifier.is_owner(chat_id) {
                 "🔒 Only the bot owner can unfollow traders.".to_string()
             } else {
-                let arg = full_text.split_whitespace().nth(1).unwrap_or("");
-                if arg.is_empty() {
-                    "Usage: <code>/unfollow &lt;wallet_address&gt;</code>".to_string()
-                } else {
-                    match unfollow_trader(state, arg).await {
-                        Ok(msg) => msg,
-                        Err(e) => {
-                            format!("⚠️ Failed to unfollow: {}", html::escape(&e.to_string()))
-                        }
+                let Some(wallet) = known_wallet(state, full_text).await else {
+                    return "Usage: <code>/unfollow &lt;wallet_address&gt;</code>".to_string();
+                };
+                match unfollow_trader(state, &wallet).await {
+                    Ok(msg) => msg,
+                    Err(e) => {
+                        format!("⚠️ Failed to unfollow: {}", html::escape(&e.to_string()))
                     }
                 }
             }
@@ -263,11 +332,17 @@ pub async fn follow_trader(state: &AppState, wallet: &str) -> anyhow::Result<Str
     portfolio
         .add_followed_trader(wallet, username.as_deref(), "manual", rank, pnl, volume)
         .await?;
+    let bankroll = match portfolio.strategy_bankroll(&strat_key).await {
+        Ok(b) => format!("\n💰 Bankroll: €{b:.2}"),
+        Err(e) => {
+            tracing::warn!(err = format!("{e:#}"), "Failed to load trader bankroll");
+            String::new()
+        }
+    };
     Ok(format!(
-        "✅ Now following <b>{}</b> (<code>{}...</code>)\n💰 Bankroll: €{:.0}",
+        "✅ Now following <b>{}</b> (<code>{}...</code>){bankroll}",
         html::escape(display),
         html::escape(short),
-        COPY_TRADER_STARTING_BANKROLL
     ))
 }
 

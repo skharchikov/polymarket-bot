@@ -66,6 +66,21 @@ pub fn digest_keyboard(
     kb
 }
 
+/// The digest for one viewer: the first `top_n` of `entries`.
+pub fn digest_screen(
+    entries: &[LeaderboardDisplay],
+    top_n: usize,
+    followed: &HashSet<String>,
+    viewer: &Viewer,
+) -> Screen {
+    let top = &entries[..top_n.min(entries.len())];
+    Screen {
+        text: format_top_traders_digest(entries, top_n),
+        keyboard: digest_keyboard(top, followed, viewer),
+        footer: true,
+    }
+}
+
 /// Whether the daily digest actually went out on this tick.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DigestOutcome {
@@ -99,8 +114,6 @@ pub async fn maybe_send_daily_digest(state: &AppState) -> Result<DigestOutcome> 
 
     match fetch_leaderboard(http, "MONTH").await {
         Ok(entries) => {
-            let text = format_top_traders_digest(&entries, cfg.digest_top_n);
-            let top = &entries[..cfg.digest_top_n.min(entries.len())];
             let followed: HashSet<String> = portfolio
                 .get_active_traders()
                 .await
@@ -123,9 +136,8 @@ pub async fn maybe_send_daily_digest(state: &AppState) -> Result<DigestOutcome> 
                 });
             let resp = state
                 .notifier
-                .broadcast_card(&subs, |viewer| Screen {
-                    text: text.clone(),
-                    keyboard: digest_keyboard(top, &followed, viewer),
+                .broadcast_card(&subs, |viewer| {
+                    digest_screen(&entries, cfg.digest_top_n, &followed, viewer)
                 })
                 .await;
             if !resp.failed.is_empty() {

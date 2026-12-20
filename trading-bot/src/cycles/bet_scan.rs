@@ -258,7 +258,7 @@ pub async fn bet_scan_cycle(
                     kelly_size: pb.kelly_size,
                     reasoning: signal.reasoning.clone(),
                     end_date: signal.end_date.clone(),
-                    context: Some(signal.context.clone()),
+                    context: Some(signal.bet_context(&decision.reason, false)),
                     strategy: strat.name.clone(),
                     source: signal.source.as_str().to_string(),
                     url: signal.polymarket_url.clone(),
@@ -310,6 +310,7 @@ pub async fn bet_scan_cycle(
                             portfolio,
                             bet_id,
                             "bet_alert",
+                            Some(strat.max_signals_per_day),
                             |_, _| None,
                         )
                         .await

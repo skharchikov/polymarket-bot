@@ -3,15 +3,14 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use polymarket_common::format::truncate;
-use polymarket_common::storage::portfolio::{Bet, BetSide};
+use polymarket_common::format::OpenBetView;
+use polymarket_common::storage::portfolio::{Bet, BetLive};
 use polymarket_common::telegram::cards;
 use polymarket_common::telegram::html;
 use polymarket_common::telegram::keyboard::{Button, Keyboard};
 use polymarket_common::telegram::screen::{Screen, Viewer};
 
 use super::routes::Route;
-use crate::config::AppConfig;
 use crate::live::ScanStats;
 use crate::scanner::live::LiveScanner;
 use crate::storage::postgres::PgPortfolio;
@@ -23,7 +22,7 @@ pub const PAGE_SIZE: usize = 8;
 pub struct ScreenCtx<'a> {
     pub portfolio: &'a PgPortfolio,
     pub scanner: &'a LiveScanner,
-    pub cfg: &'a AppConfig,
+    pub strategies: &'a [StrategyProfile],
     /// Bot kind used to scope the subscriber list (`notifier.bot_kind()`).
     pub bot: &'a str,
     pub stats: &'a ScanStats,
@@ -70,6 +69,7 @@ pub fn home_screen(viewer: &Viewer) -> Screen {
         text: "👋 <b>Polymarket Signal Bot</b>\n\nPick a section below, or use /stats, /open, /brier, /health."
             .to_string(),
         keyboard: home_keyboard(viewer),
+        footer: false,
     }
 }
 
@@ -77,29 +77,22 @@ fn page_count(total: usize) -> usize {
     total.div_ceil(PAGE_SIZE).max(1)
 }
 
-/// Header text for the Open screen (`page` is zero-based, already clamped).
-pub fn open_page_text(total: usize, page: usize) -> String {
-    if total == 0 {
-        return "🎯 <b>Open bets</b>\n\nNo open bets.".to_string();
+const OPEN_TITLE: &str = "🎯 <b>Open bets</b>";
+
+/// Text of one Open page (`page` is zero-based, already clamped).
+pub fn open_page_text(views: &[OpenBetView], page: usize) -> String {
+    if views.is_empty() {
+        return format!("{OPEN_TITLE}\n\nNo open bets.");
     }
-    format!(
-        "🎯 <b>Open bets</b> {}/{}\n\n{} open — tap one for details.",
-        page + 1,
-        page_count(total),
-        total
-    )
+    cards::bets_page(OPEN_TITLE, views, page, PAGE_SIZE)
 }
 
 /// Keyboard for one Open page. `bets` is the slice shown on this page.
 pub fn open_page_keyboard(bets: &[Bet], total: usize, page: usize) -> Keyboard {
     let mut kb = Keyboard::new();
-    for b in bets {
-        let dot = match b.side {
-            BetSide::Yes => "🟢",
-            BetSide::No => "🔴",
-        };
+    for (i, b) in bets.iter().enumerate() {
         kb = kb.row(vec![Button::cb(
-            format!("{dot} {}", truncate(&b.question, 40)),
+            cards::bet_button_label(page * PAGE_SIZE + i + 1, b),
             Route::Bet {
                 id: b.id,
                 expanded: false,
@@ -121,13 +114,10 @@ pub fn open_page_keyboard(bets: &[Bet], total: usize, page: usize) -> Keyboard {
     kb.row(vec![home_button()])
 }
 
-/// Bet detail screen: the shared card, the live price line when known, and
-/// (outside alert context) a back button to the list.
-pub fn bet_screen(bet: &Bet, expanded: bool, alert: bool, yes_price: Option<f64>) -> Screen {
-    let mut s = cards::bet_card(bet, expanded, alert);
-    if let Some(p) = yes_price {
-        cards::add_live_line(&mut s, bet, p);
-    }
+/// Bet detail screen: the shared card and (outside alert context) a back
+/// button to the list.
+pub fn bet_screen(bet: &Bet, expanded: bool, alert: bool, live: &BetLive) -> Screen {
+    let mut s = cards::bet_card(bet, expanded, alert, live);
     if !alert {
         s.keyboard = s.keyboard.row(vec![Button::cb(
             "◀ Open bets",
@@ -178,9 +168,8 @@ pub fn confirm_keyboard(confirm_data: &str, cancel_data: &str) -> Keyboard {
 }
 
 async fn admin_screen(ctx: &ScreenCtx<'_>) -> Result<Screen> {
-    let profiles = StrategyProfile::from_config(ctx.cfg);
     let mut rows: Vec<(String, String, bool)> = Vec::new();
-    for p in &profiles {
+    for p in ctx.strategies {
         let paused = ctx.portfolio.is_strategy_paused(&p.name).await?;
         rows.push((p.label().to_string(), p.name.clone(), paused));
     }
@@ -195,6 +184,7 @@ async fn admin_screen(ctx: &ScreenCtx<'_>) -> Result<Screen> {
     Ok(Screen {
         text: lines.join("\n"),
         keyboard: admin_keyboard(&pairs, active),
+        footer: false,
     })
 }
 
@@ -233,27 +223,37 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
         Route::Portfolio => Ok(Screen {
             text: ctx.portfolio.stats_summary_ml_only().await?,
             keyboard: back_home(),
+            footer: false,
         }),
         Route::Model => Ok(Screen {
             text: ctx.portfolio.brier_summary().await?,
             keyboard: back_home(),
+            footer: false,
         }),
         Route::Health => Ok(Screen {
             text: health_text(ctx).await,
             keyboard: back_home(),
+            footer: false,
         }),
         Route::Open { page } => {
             let bets = ctx.portfolio.open_ml_bets().await?;
             let total = bets.len();
             let page = (*page).min(page_count(total) - 1);
-            let slice: Vec<Bet> = bets
-                .into_iter()
-                .skip(page * PAGE_SIZE)
-                .take(PAGE_SIZE)
+            let prices = ctx.portfolio.yes_prices(&bets).await;
+            let views: Vec<OpenBetView> = bets
+                .iter()
+                .zip(prices)
+                .map(|(bet, current_yes_price)| OpenBetView {
+                    bet,
+                    current_yes_price,
+                })
                 .collect();
+            let start = page * PAGE_SIZE;
+            let shown = &bets[start..(start + PAGE_SIZE).min(total)];
             Ok(Screen {
-                text: open_page_text(total, page),
-                keyboard: open_page_keyboard(&slice, total, page),
+                text: open_page_text(&views, page),
+                keyboard: open_page_keyboard(shown, total, page),
+                footer: false,
             })
         }
         Route::Bet {
@@ -262,12 +262,13 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
             alert,
         } => match ctx.portfolio.bet_by_id(*id).await? {
             Some(bet) => {
-                let price = if bet.resolved {
-                    None
-                } else {
-                    ctx.portfolio.current_yes_price(&bet.market_id).await
-                };
-                Ok(bet_screen(&bet, *expanded, *alert, price))
+                let max_signals = ctx
+                    .strategies
+                    .iter()
+                    .find(|s| s.name == bet.strategy)
+                    .map(|s| s.max_signals_per_day);
+                let live = ctx.portfolio.bet_live(&bet, max_signals).await;
+                Ok(bet_screen(&bet, *expanded, *alert, &live))
             }
             None => Err(BetMissing.into()),
         },
@@ -291,12 +292,14 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
                 .to_data(),
                 &Route::Admin.to_data(),
             ),
+            footer: false,
         }),
         Route::Subscribers => {
             let rows = ctx.portfolio.list_subscribers(ctx.bot).await?;
             Ok(Screen {
                 text: polymarket_common::format::format_subscribers(&rows),
                 keyboard: Keyboard::new().row(vec![Button::cb("◀ Admin", Route::Admin.to_data())]),
+                footer: false,
             })
         }
     }
@@ -305,6 +308,7 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polymarket_common::storage::portfolio::BetSide;
     use polymarket_common::telegram::keyboard::Button;
 
     fn datas(kb: &Keyboard) -> Vec<String> {
@@ -367,23 +371,12 @@ mod tests {
     #[test]
     fn bet_screen_back_row_only_outside_alerts() {
         let b = sample_bet();
-        let list = bet_screen(&b, true, false, None);
+        let list = bet_screen(&b, true, false, &BetLive::default());
         assert!(datas(&list.keyboard).contains(&"v1:open:0".to_string()));
         assert!(datas(&list.keyboard).contains(&"v1:bet:5".to_string()));
-        let alert = bet_screen(&b, true, true, None);
+        let alert = bet_screen(&b, true, true, &BetLive::default());
         assert!(!datas(&alert.keyboard).contains(&"v1:open:0".to_string()));
         assert!(datas(&alert.keyboard).contains(&"v1:bet:5:a".to_string()));
-    }
-
-    #[test]
-    fn bet_screen_shows_live_line_when_price_known() {
-        let b = sample_bet();
-        assert!(
-            bet_screen(&b, false, false, Some(0.5))
-                .text
-                .contains("Now 50.0¢ · PnL +€0.90")
-        );
-        assert!(!bet_screen(&b, false, false, None).text.contains("Now "));
     }
 
     #[test]
@@ -425,7 +418,12 @@ mod tests {
 
     #[test]
     fn open_empty_text() {
-        assert!(open_page_text(0, 0).contains("No open bets."));
-        assert!(open_page_text(17, 1).contains("2/3"));
+        assert!(open_page_text(&[], 0).contains("No open bets."));
+    }
+
+    #[test]
+    fn open_buttons_carry_the_list_numbers() {
+        let kb = open_page_keyboard(&[sample_bet()], 9, 1);
+        assert!(texts(&kb).contains(&"9. 🟢 q".to_string()));
     }
 }

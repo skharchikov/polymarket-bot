@@ -1,8 +1,13 @@
 //! Copy-bot screens: pure keyboard/text builders plus DB-backed `render`.
 
 use anyhow::Result;
-use polymarket_common::format::{TraderRow, format_dollars, format_subscribers, truncate};
-use polymarket_common::storage::portfolio::{Bet, BetSide};
+use std::collections::HashSet;
+
+use polymarket_common::format::{
+    OpenBetView, TraderRow, format_dollars, format_past_traders, format_subscribers,
+    format_traders, truncate,
+};
+use polymarket_common::storage::portfolio::{Bet, BetLive};
 use polymarket_common::telegram::cards;
 use polymarket_common::telegram::html;
 use polymarket_common::telegram::keyboard::{Button, Keyboard};
@@ -10,12 +15,14 @@ use polymarket_common::telegram::screen::{Screen, Viewer};
 
 use super::commands::short_wallet;
 use super::routes::{Origin, Route};
+use crate::cycles::digest::digest_screen;
 use crate::scanner::copy_trader::{LeaderboardDisplay, fetch_trader_stats};
 use crate::scanner::leaderboard_cache::Period;
 use crate::state::AppState;
 
 pub const PAGE_SIZE: usize = 8;
-const LEADERBOARD_TOP: usize = 10;
+/// Past traders listed on one screen.
+const PAST_LIMIT: usize = 20;
 
 /// Everything a screen may need, borrowed from the live loop.
 pub struct ScreenCtx<'a> {
@@ -62,6 +69,7 @@ pub fn home_screen(viewer: &Viewer) -> Screen {
         text: "👋 <b>Polymarket Copy Trading Bot</b>\n\nPick a section below, or use /stats, /copy, /traders, /leaderboard."
             .to_string(),
         keyboard: home_keyboard(viewer),
+        footer: false,
     }
 }
 
@@ -70,7 +78,13 @@ pub fn back_route(origin: Origin) -> Route {
     match origin {
         Origin::Lb(p) => Route::Leaderboard(p),
         Origin::Followed => Route::Traders,
-        Origin::Digest => Route::Home,
+        Origin::Past => Route::PastTraders,
+        Origin::Digest => Route::Digest,
+        Origin::Bet { id, alert } => Route::Bet {
+            id,
+            expanded: false,
+            alert,
+        },
     }
 }
 
@@ -93,28 +107,85 @@ pub fn tab_row(current: Period) -> Vec<Button> {
     .collect()
 }
 
-pub fn leaderboard_keyboard(period: Period, rows: &[LeaderboardDisplay]) -> Keyboard {
-    let mut kb = Keyboard::new().row(tab_row(period));
-    for r in rows.iter().take(LEADERBOARD_TOP) {
-        kb = kb.row(vec![Button::cb(
-            format!(
-                "#{} {} · {}",
-                r.rank,
-                truncate(&r.name, 24),
-                format_dollars(r.pnl)
-            ),
-            Route::Trader {
-                wallet: r.wallet.clone(),
-                from: Origin::Lb(period),
-            }
-            .to_data(),
-        )]);
+/// Ranked list; traders in `followed` are ticked.
+pub fn leaderboard_text(
+    period: Period,
+    rows: &[LeaderboardDisplay],
+    followed: &HashSet<String>,
+) -> String {
+    let title = match period {
+        Period::Day => "Today",
+        Period::Month => "This month",
+        Period::All => "All time",
+    };
+    let head = format!("🏆 <b>Leaderboard</b> — {title}");
+    if rows.is_empty() {
+        return format!("{head}\n\nNo data right now.");
     }
-    kb.row(vec![home_button()])
+    let mut any_followed = false;
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let place = match r.rank {
+                1 => "🥇".to_string(),
+                2 => "🥈".to_string(),
+                3 => "🥉".to_string(),
+                n => format!("{n}."),
+            };
+            let is_followed = followed.contains(&r.wallet.to_lowercase());
+            any_followed |= is_followed;
+            format!(
+                "{place} {}{} · {} · vol {}",
+                html::b(&truncate(&r.name, 24)),
+                if is_followed { " ✓" } else { "" },
+                format_dollars(r.pnl),
+                format_dollars(r.volume)
+            )
+        })
+        .collect();
+    let legend = if any_followed {
+        "\n\n✓ = we copy them"
+    } else {
+        ""
+    };
+    format!("{head}\n\n{}{legend}", lines.join("\n"))
 }
 
-/// Trader card keyboard. `followed` = actively followed; `owner` = viewer is the owner.
-pub fn trader_keyboard(wallet: &str, from: Origin, followed: bool, owner: bool) -> Keyboard {
+/// Two buttons per row.
+fn pairs(mut kb: Keyboard, buttons: Vec<Button>) -> Keyboard {
+    let mut buttons = buttons.into_iter();
+    while let Some(first) = buttons.next() {
+        kb = kb.row(std::iter::once(first).chain(buttons.next()).collect());
+    }
+    kb
+}
+
+pub fn leaderboard_keyboard(period: Period, rows: &[LeaderboardDisplay]) -> Keyboard {
+    let buttons = rows
+        .iter()
+        .map(|r| {
+            Button::cb(
+                format!("{}. {}", r.rank, truncate(&r.name, 18)),
+                Route::Trader {
+                    wallet: r.wallet.clone(),
+                    from: Origin::Lb(period),
+                }
+                .to_data(),
+            )
+        })
+        .collect();
+    pairs(Keyboard::new().row(tab_row(period)), buttons).row(vec![home_button()])
+}
+
+/// Trader card keyboard. `followed` = actively followed; `positions` = we hold
+/// copies of their bets; `owner` = viewer is the owner.
+pub fn trader_keyboard(
+    wallet: &str,
+    from: Origin,
+    followed: bool,
+    positions: bool,
+    owner: bool,
+) -> Keyboard {
     let wallet_s = wallet.to_string();
     let mut kb = Keyboard::new();
     if owner {
@@ -141,7 +212,7 @@ pub fn trader_keyboard(wallet: &str, from: Origin, followed: bool, owner: bool) 
         kb = kb.row(vec![btn]);
     }
     let mut row = Vec::new();
-    if followed {
+    if followed || positions {
         row.push(Button::cb(
             "📂 Positions",
             Route::Positions {
@@ -171,27 +242,21 @@ fn page_count(total: usize) -> usize {
     total.div_ceil(PAGE_SIZE).max(1)
 }
 
-/// Header text for the Copies screen (`page` zero-based, already clamped).
-pub fn copies_page_text(total: usize, page: usize) -> String {
-    if total == 0 {
-        return "📂 <b>Open copies</b>\n\nNo open copy-trade positions.".to_string();
+const COPIES_TITLE: &str = "📂 <b>Open copies</b>";
+
+/// Text of one Copies page (`page` zero-based, already clamped).
+pub fn copies_page_text(views: &[OpenBetView], page: usize) -> String {
+    if views.is_empty() {
+        return format!("{COPIES_TITLE}\n\nNo open copy-trade positions.");
     }
-    format!(
-        "📂 <b>Open copies</b> {}/{}\n\n{} open — tap one for details.",
-        page + 1,
-        page_count(total),
-        total
-    )
+    cards::bets_page(COPIES_TITLE, views, page, PAGE_SIZE)
 }
 
-fn bet_buttons(mut kb: Keyboard, bets: &[Bet]) -> Keyboard {
-    for b in bets {
-        let dot = match b.side {
-            BetSide::Yes => "🟢",
-            BetSide::No => "🔴",
-        };
+/// One button per bet, numbered from `first`.
+fn bet_buttons(mut kb: Keyboard, bets: &[Bet], first: usize) -> Keyboard {
+    for (i, b) in bets.iter().enumerate() {
         kb = kb.row(vec![Button::cb(
-            format!("{dot} {}", truncate(&b.question, 40)),
+            cards::bet_button_label(first + i, b),
             Route::Bet {
                 id: b.id,
                 expanded: false,
@@ -203,9 +268,21 @@ fn bet_buttons(mut kb: Keyboard, bets: &[Bet]) -> Keyboard {
     kb
 }
 
+/// Pair each bet with its current price.
+async fn priced<'a>(state: &AppState, bets: &'a [Bet]) -> Vec<OpenBetView<'a>> {
+    let prices = state.portfolio.yes_prices(bets).await;
+    bets.iter()
+        .zip(prices)
+        .map(|(bet, current_yes_price)| OpenBetView {
+            bet,
+            current_yes_price,
+        })
+        .collect()
+}
+
 /// Keyboard for one Copies page. `bets` is the slice shown on this page.
 pub fn copies_page_keyboard(bets: &[Bet], total: usize, page: usize) -> Keyboard {
-    let mut kb = bet_buttons(Keyboard::new(), bets);
+    let mut kb = bet_buttons(Keyboard::new(), bets, page * PAGE_SIZE + 1);
     let mut nav = Vec::new();
     if page > 0 {
         nav.push(Button::cb("◀", Route::Copies { page: page - 1 }.to_data()));
@@ -219,23 +296,26 @@ pub fn copies_page_keyboard(bets: &[Bet], total: usize, page: usize) -> Keyboard
     kb.row(vec![home_button()])
 }
 
-/// Bet detail screen: the shared card, the live price line when known, the
-/// `👤 Trader` button for copy bets, and (outside alert context) a back
-/// button to the list.
-pub fn bet_screen(bet: &Bet, expanded: bool, alert: bool, yes_price: Option<f64>) -> Screen {
-    let mut s = cards::bet_card(bet, expanded, alert);
-    if let Some(p) = yes_price {
-        cards::add_live_line(&mut s, bet, p);
-    }
-    if let Some(c) = &bet.copy_ref {
-        s.keyboard = s.keyboard.row(vec![Button::cb(
-            format!("👤 {}", c.trader),
-            Route::Trader {
-                wallet: c.wallet.clone(),
-                from: Origin::Followed,
-            }
-            .to_data(),
-        )]);
+/// `👤 name` button opening the copied trader; `◀ Back` there returns to the
+/// bet. `None` for bets that are not copies.
+pub fn trader_button(bet: &Bet, alert: bool) -> Option<Button> {
+    let c = bet.copy_ref.as_ref()?;
+    Some(Button::cb(
+        format!("👤 {}", truncate(c.name(), 32)),
+        Route::Trader {
+            wallet: c.wallet.clone(),
+            from: Origin::Bet { id: bet.id, alert },
+        }
+        .to_data(),
+    ))
+}
+
+/// Bet detail screen: the shared card, the trader button for copy bets, and
+/// (outside alert context) a back button to the list.
+pub fn bet_screen(bet: &Bet, expanded: bool, alert: bool, live: &BetLive) -> Screen {
+    let mut s = cards::bet_card(bet, expanded, alert, live);
+    if let Some(b) = trader_button(bet, alert) {
+        s.keyboard = s.keyboard.row(vec![b]);
     }
     if !alert {
         s.keyboard = s.keyboard.row(vec![Button::cb(
@@ -255,20 +335,56 @@ pub fn admin_keyboard(subscribers: usize) -> Keyboard {
         .row(vec![home_button()])
 }
 
-/// One button per followed trader.
-pub fn traders_keyboard(rows: &[TraderRow]) -> Keyboard {
-    let mut kb = Keyboard::new();
-    for r in rows {
+fn trader_buttons(rows: &[TraderRow], from: Origin) -> Vec<Button> {
+    rows.iter()
+        .map(|r| {
+            Button::cb(
+                truncate(&r.name, 18),
+                Route::Trader {
+                    wallet: r.wallet.clone(),
+                    from,
+                }
+                .to_data(),
+            )
+        })
+        .collect()
+}
+
+/// Followed traders, then `➕ Follow by wallet` (owner) and the past list.
+pub fn traders_keyboard(rows: &[TraderRow], past: usize, owner: bool) -> Keyboard {
+    let mut kb = pairs(Keyboard::new(), trader_buttons(rows, Origin::Followed));
+    if owner {
         kb = kb.row(vec![Button::cb(
-            truncate(&r.name, 32),
-            Route::Trader {
-                wallet: r.wallet.clone(),
-                from: Origin::Followed,
-            }
-            .to_data(),
+            "➕ Follow by wallet",
+            Route::FollowPrompt.to_data(),
+        )]);
+    }
+    if past > 0 {
+        kb = kb.row(vec![Button::cb(
+            format!("🕓 Previously followed ({past})"),
+            Route::PastTraders.to_data(),
         )]);
     }
     kb.row(vec![home_button()])
+}
+
+pub fn past_traders_keyboard(rows: &[TraderRow]) -> Keyboard {
+    pairs(Keyboard::new(), trader_buttons(rows, Origin::Past))
+        .row(vec![Button::cb("◀ Back", Route::Traders.to_data())])
+}
+
+/// Wallets we follow, lower-cased. Empty (logged) when they cannot be loaded.
+async fn followed_wallets(state: &AppState) -> HashSet<String> {
+    match state.portfolio.get_active_traders().await {
+        Ok(t) => t
+            .into_iter()
+            .map(|t| t.proxy_wallet.to_lowercase())
+            .collect(),
+        Err(e) => {
+            tracing::warn!(err = format!("{e:#}"), "Failed to load followed traders");
+            HashSet::new()
+        }
+    }
 }
 
 fn period_for(origin: Origin) -> Period {
@@ -305,11 +421,8 @@ async fn trader_screen(
     from: Origin,
 ) -> Result<Screen> {
     let state = ctx.state;
-    let followed = state
-        .portfolio
-        .get_trader_by_wallet(wallet)
-        .await?
-        .filter(|t| t.active);
+    let known = state.portfolio.get_trader_by_wallet(wallet).await?;
+    let followed = known.as_ref().is_some_and(|t| t.active);
     let period = period_for(from);
     // Stats failure must not fail the card.
     let stats = match fetch_trader_stats(&state.http, wallet, period.as_api()).await {
@@ -319,7 +432,7 @@ async fn trader_screen(
             None
         }
     };
-    let name = followed
+    let name = known
         .as_ref()
         .and_then(|t| t.username.clone())
         .or_else(|| stats.as_ref().and_then(|s| s.username.clone()))
@@ -334,26 +447,38 @@ async fn trader_screen(
             period_label(period)
         ));
     }
-    if let Some(t) = &followed {
-        lines.push(format!(
-            "📋 Copying since {}",
-            t.added_at.format("%Y-%m-%d")
-        ));
-        let rows = state.portfolio.trader_rows().await?;
-        if let Some(r) = rows.iter().find(|r| r.wallet == wallet) {
+    let mut open = 0;
+    if let Some(t) = &known {
+        let bets = state.portfolio.open_bets().await.unwrap_or_default();
+        let rows = state
+            .portfolio
+            .rows_for(std::slice::from_ref(t), &bets)
+            .await;
+        if let Some(r) = rows.first() {
+            open = r.open;
+            lines.push(if followed {
+                format!("📋 Copying since {}", t.added_at.format("%Y-%m-%d"))
+            } else {
+                "📋 Copied before, not followed now".to_string()
+            });
             lines.push(format!(
-                "✅ {}W / ❌ {}L · PnL €{:+.2}",
-                r.wins, r.losses, r.pnl
+                "🤝 With us {}W/{}L · {} · bankroll €{:.2} · {} open",
+                r.wins,
+                r.losses,
+                cards::money(r.pnl),
+                r.bankroll,
+                r.open
             ));
-            lines.push(format!(
-                "💰 Bankroll €{:.0} · 📂 {} open",
-                r.bankroll, r.open
-            ));
+            if !followed && r.open > 0 {
+                lines.push("↩️ Open copies still close when they sell.".to_string());
+            }
         }
     }
+    lines.push(format!("🔑 {}", html::code(wallet)));
     Ok(Screen {
         text: lines.join("\n"),
-        keyboard: trader_keyboard(wallet, from, followed.is_some(), viewer.is_owner),
+        keyboard: trader_keyboard(wallet, from, followed, open > 0, viewer.is_owner),
+        footer: false,
     })
 }
 
@@ -363,42 +488,46 @@ async fn positions_screen(ctx: &ScreenCtx<'_>, wallet: &str, from: Origin) -> Re
         from,
     };
     let back_kb = |kb: Keyboard| kb.row(vec![Button::cb("◀ Back", back.to_data())]);
-    let followed = ctx
+    let name = ctx
         .state
         .portfolio
         .get_trader_by_wallet(wallet)
         .await?
-        .filter(|t| t.active);
-    let Some(t) = followed else {
-        return Ok(Screen {
-            text: "Not following this trader.".to_string(),
-            keyboard: back_kb(Keyboard::new()),
-        });
-    };
-    let name = t
-        .username
+        .and_then(|t| t.username)
         .unwrap_or_else(|| short_wallet(wallet).to_string());
+    let title = format!("📂 {}", html::b(&name));
     let bets = bets_for_wallet(ctx.state.portfolio.open_bets().await?, wallet);
-    let total = bets.len();
+    if bets.is_empty() {
+        return Ok(Screen {
+            text: format!("{title}\n\nNo open copies."),
+            keyboard: back_kb(Keyboard::new()),
+            footer: false,
+        });
+    }
     let cap = PAGE_SIZE * 2;
-    let text = if bets.is_empty() {
-        format!("📂 <b>{}</b>\n\nNo open copies.", html::escape(&name))
-    } else {
-        format!(
-            "📂 <b>{}</b>\n\n{}",
-            html::escape(&name),
-            if total > cap {
-                format!("{total} open, showing {cap} of {total} — tap one for details.")
-            } else {
-                format!("{total} open — tap one for details.")
-            }
-        )
-    };
-    let shown: Vec<Bet> = bets.into_iter().take(cap).collect();
+    let views = priced(ctx.state, &bets).await;
     Ok(Screen {
-        text,
-        keyboard: back_kb(bet_buttons(Keyboard::new(), &shown)),
+        text: cards::bets_page(&title, &views, 0, cap),
+        keyboard: back_kb(bet_buttons(
+            Keyboard::new(),
+            &bets[..cap.min(bets.len())],
+            1,
+        )),
+        footer: false,
     })
+}
+
+/// What happens to `open` copies once their trader is unfollowed.
+fn unfollow_text(name: &str, open: usize) -> String {
+    let rest = match open {
+        0 => String::new(),
+        1 => " Their 1 open copy stays and still closes when they sell.".to_string(),
+        n => format!(" Their {n} open copies stay and still close when they sell."),
+    };
+    format!(
+        "Unfollow {}?\n\nNo new bets will be copied.{rest}",
+        html::b(name)
+    )
 }
 
 async fn unfollow_confirm_screen(
@@ -415,11 +544,7 @@ async fn unfollow_confirm_screen(
         .unwrap_or_else(|| short_wallet(wallet).to_string());
     let open = bets_for_wallet(ctx.state.portfolio.open_bets().await?, wallet).len();
     Ok(Screen {
-        text: format!(
-            "Unfollow {}? Their {open} open {} stay open.",
-            html::escape(&name),
-            if open == 1 { "copy" } else { "copies" }
-        ),
+        text: unfollow_text(&name, open),
         keyboard: confirm_keyboard(
             &Route::Unfollow {
                 wallet: wallet.to_string(),
@@ -433,6 +558,7 @@ async fn unfollow_confirm_screen(
             }
             .to_data(),
         ),
+        footer: false,
     })
 }
 
@@ -444,6 +570,7 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
         Route::Stats => Ok(Screen {
             text: state.portfolio.stats_summary_copy().await?,
             keyboard: back_home(),
+            footer: false,
         }),
         Route::Copies { page } => {
             let bets: Vec<Bet> = state
@@ -451,18 +578,17 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
                 .open_bets()
                 .await?
                 .into_iter()
-                .filter(|b| b.strategy.starts_with("copy:"))
+                .filter(Bet::is_copy)
                 .collect();
             let total = bets.len();
             let page = (*page).min(page_count(total) - 1);
-            let slice: Vec<Bet> = bets
-                .into_iter()
-                .skip(page * PAGE_SIZE)
-                .take(PAGE_SIZE)
-                .collect();
+            let views = priced(state, &bets).await;
+            let start = page * PAGE_SIZE;
+            let shown = &bets[start..(start + PAGE_SIZE).min(total)];
             Ok(Screen {
-                text: copies_page_text(total, page),
-                keyboard: copies_page_keyboard(&slice, total, page),
+                text: copies_page_text(&views, page),
+                keyboard: copies_page_keyboard(shown, total, page),
+                footer: false,
             })
         }
         Route::Bet {
@@ -471,44 +597,54 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
             alert,
         } => match state.portfolio.bet_by_id(*id).await? {
             Some(bet) => {
-                let price = if bet.resolved {
-                    None
-                } else {
-                    state.portfolio.current_yes_price(&bet.market_id).await
-                };
-                Ok(bet_screen(&bet, *expanded, *alert, price))
+                let live = state.portfolio.bet_live(&bet, None).await;
+                Ok(bet_screen(&bet, *expanded, *alert, &live))
             }
             None => Err(BetMissing.into()),
         },
         Route::Traders => {
-            let rows = state.portfolio.trader_rows().await?;
-            let text = if rows.is_empty() {
-                polymarket_common::format::format_traders(&rows)
-            } else {
-                format!(
-                    "👥 <b>Followed traders</b>\n\n{} followed — tap one for details.",
-                    rows.len()
-                )
-            };
+            let traders = state.portfolio.get_active_traders().await?;
+            let past = state.portfolio.get_past_traders().await?.len();
+            let bets = state.portfolio.open_bets().await.unwrap_or_default();
+            let rows = state.portfolio.rows_for(&traders, &bets).await;
             Ok(Screen {
-                text,
-                keyboard: traders_keyboard(&rows),
+                text: format_traders(&rows),
+                keyboard: traders_keyboard(&rows, past, viewer.is_owner),
+                footer: false,
             })
+        }
+        Route::PastTraders => {
+            let mut traders = state.portfolio.get_past_traders().await?;
+            traders.truncate(PAST_LIMIT);
+            let bets = state.portfolio.open_bets().await.unwrap_or_default();
+            let rows = state.portfolio.rows_for(&traders, &bets).await;
+            Ok(Screen {
+                text: format_past_traders(&rows),
+                keyboard: past_traders_keyboard(&rows),
+                footer: false,
+            })
+        }
+        Route::Digest => {
+            let rows = state.leaderboard.get(&state.http, Period::Month).await?;
+            let followed = followed_wallets(state).await;
+            Ok(digest_screen(
+                &rows,
+                state.cfg.digest_top_n,
+                &followed,
+                viewer,
+            ))
         }
         Route::Leaderboard(p) => {
             let rows = state.leaderboard.get(&state.http, *p).await?;
-            let title = match p {
-                Period::Day => "Today",
-                Period::Month => "This month",
-                Period::All => "All time",
-            };
+            let followed = followed_wallets(state).await;
             Ok(Screen {
-                text: format!(
-                    "🏆 <b>Leaderboard</b> — {title}\n\nTop {LEADERBOARD_TOP} by PnL. Tap a trader for details."
-                ),
+                text: leaderboard_text(*p, &rows, &followed),
                 keyboard: leaderboard_keyboard(*p, &rows),
+                footer: false,
             })
         }
+        // Answered by `handle_tap` with a prompt message.
+        Route::FollowPrompt => Ok(home_screen(viewer)),
         // Follow and Unfollow{confirm:true} are applied by `handle_tap` first.
         Route::Trader { wallet, from }
         | Route::Follow { wallet, from }
@@ -532,6 +668,7 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
             Ok(Screen {
                 text: html::b("🛠 Admin"),
                 keyboard: admin_keyboard(active),
+                footer: false,
             })
         }
         Route::Subscribers => {
@@ -542,6 +679,7 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
             Ok(Screen {
                 text: format_subscribers(&rows),
                 keyboard: Keyboard::new().row(vec![Button::cb("◀ Admin", Route::Admin.to_data())]),
+                footer: false,
             })
         }
     }
@@ -550,6 +688,7 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polymarket_common::storage::portfolio::BetSide;
 
     const W: &str = "0x1234567890abcdef1234567890abcdef12345678";
 
@@ -617,6 +756,8 @@ mod tests {
             wallet: W.into(),
             price: 0.4,
             size_usd: 10.0,
+            rank: None,
+            pnl: None,
         });
         b
     }
@@ -624,25 +765,15 @@ mod tests {
     #[test]
     fn bet_screen_back_row_only_outside_alerts_and_trader_always() {
         let b = copy_bet();
-        let trader = format!("v1:tr:{W}:f");
-        let list = bet_screen(&b, true, false, None);
+        let trader = format!("v1:tr:{W}:b5");
+        let list = bet_screen(&b, true, false, &BetLive::default());
         assert!(datas(&list.keyboard).contains(&"v1:cp:0".to_string()));
         assert!(datas(&list.keyboard).contains(&trader));
-        let alert = bet_screen(&b, true, true, None);
+        let alert = bet_screen(&b, true, true, &BetLive::default());
         assert!(!datas(&alert.keyboard).contains(&"v1:cp:0".to_string()));
-        assert!(datas(&alert.keyboard).contains(&trader));
+        assert!(datas(&alert.keyboard).contains(&format!("v1:tr:{W}:a5")));
         assert!(datas(&alert.keyboard).contains(&"v1:bet:5:a".to_string()));
         assert!(texts(&alert.keyboard).contains(&"👤 alice".to_string()));
-    }
-
-    #[test]
-    fn bet_screen_shows_live_line_when_price_known() {
-        let b = copy_bet();
-        assert!(
-            bet_screen(&b, false, false, Some(0.5))
-                .text
-                .contains("Now 50.0¢ · PnL +€0.90")
-        );
     }
 
     #[test]
@@ -653,7 +784,7 @@ mod tests {
 
     #[test]
     fn non_owner_unfollowed_has_no_follow_button() {
-        let kb = trader_keyboard(W, Origin::Followed, false, false);
+        let kb = trader_keyboard(W, Origin::Followed, false, false, false);
         assert!(!datas(&kb).iter().any(|d| d.starts_with("v1:fo:")));
         assert!(!datas(&kb).iter().any(|d| d.starts_with("v1:pos:")));
         assert!(texts(&kb).contains(&"🔗 Profile".to_string()));
@@ -661,7 +792,7 @@ mod tests {
 
     #[test]
     fn owner_followed_has_unfollow_and_positions() {
-        let kb = trader_keyboard(W, Origin::Lb(Period::Day), true, true);
+        let kb = trader_keyboard(W, Origin::Lb(Period::Day), true, false, true);
         let d = datas(&kb);
         assert!(d.contains(&format!("v1:uf:{W}:ld")));
         assert!(d.contains(&format!("v1:pos:{W}:ld")));
@@ -671,11 +802,33 @@ mod tests {
 
     #[test]
     fn owner_unfollowed_has_follow_only() {
-        let kb = trader_keyboard(W, Origin::Digest, false, true);
+        let kb = trader_keyboard(W, Origin::Digest, false, false, true);
         let d = datas(&kb);
         assert!(d.contains(&format!("v1:fo:{W}:g")));
         assert!(!d.iter().any(|x| x.starts_with("v1:uf:")));
-        assert!(d.contains(&"v1:home".to_string()));
+        assert!(d.contains(&"v1:dg".to_string()));
+    }
+
+    #[test]
+    fn unfollowed_trader_with_open_copies_keeps_positions() {
+        let kb = trader_keyboard(W, Origin::Past, false, true, true);
+        assert!(datas(&kb).contains(&format!("v1:pos:{W}:p")));
+        assert!(datas(&kb).contains(&format!("v1:fo:{W}:p")));
+    }
+
+    #[test]
+    fn unfollow_text_says_what_happens_to_open_copies() {
+        assert!(!unfollow_text("a", 0).contains("Their"));
+        assert!(unfollow_text("a<b", 1).contains("a&lt;b"));
+        assert!(unfollow_text("a", 1).contains("1 open copy stays and still closes"));
+        assert!(unfollow_text("a", 2).contains("2 open copies stay and still close"));
+    }
+
+    #[test]
+    fn traders_keyboard_adds_follow_for_owner_and_past_when_any() {
+        let owner = datas(&traders_keyboard(&[], 2, true));
+        assert_eq!(owner, vec!["v1:ask", "v1:past", "v1:home"]);
+        assert_eq!(datas(&traders_keyboard(&[], 0, false)), vec!["v1:home"]);
     }
 
     #[test]
@@ -690,7 +843,12 @@ mod tests {
             Route::Leaderboard(Period::Day)
         );
         assert_eq!(back_route(Origin::Followed), Route::Traders);
-        assert_eq!(back_route(Origin::Digest), Route::Home);
+        assert_eq!(back_route(Origin::Digest), Route::Digest);
+        assert_eq!(back_route(Origin::Past), Route::PastTraders);
+        assert_eq!(
+            back_route(Origin::Bet { id: 5, alert: true }).to_data(),
+            "v1:bet:5:a"
+        );
     }
 
     #[test]
@@ -715,8 +873,12 @@ mod tests {
             wallet: W.into(),
         }];
         let kb = leaderboard_keyboard(Period::Month, &rows);
-        assert!(texts(&kb).contains(&"#1 a<b> · $2K".to_string()));
+        assert!(texts(&kb).contains(&"1. a<b>".to_string()));
         assert!(datas(&kb).contains(&format!("v1:tr:{W}:lm")));
+        let t = leaderboard_text(Period::Month, &rows, &[W.to_string()].into());
+        assert!(t.contains("🥇 <b>a&lt;b&gt;</b> ✓ · $2K · vol $2"), "{t}");
+        assert!(t.contains("✓ = we copy them"));
+        assert!(!leaderboard_text(Period::Month, &rows, &HashSet::new()).contains('✓'));
     }
 
     #[test]
@@ -724,8 +886,7 @@ mod tests {
         let kb = copies_page_keyboard(&[], 17, 0);
         assert!(datas(&kb).contains(&"v1:cp:1".to_string()));
         assert!(!texts(&kb).contains(&"◀".to_string()));
-        assert!(copies_page_text(0, 0).contains("No open copy-trade positions"));
-        assert!(copies_page_text(17, 1).contains("2/3"));
+        assert!(copies_page_text(&[], 0).contains("No open copy-trade positions"));
     }
 
     #[test]

@@ -117,6 +117,7 @@ pub async fn alert_loop(
             let screen = Screen {
                 text: msg,
                 keyboard: Keyboard::new().row(buttons),
+                footer: true,
             };
             if let Err(e) = notifier
                 .send_card(notifier.owner_chat_id(), &screen, None)
@@ -165,6 +166,7 @@ pub async fn alert_loop(
                 let corr_decisions =
                     super::portfolio_correlation_check(&scanner, &portfolio, &corr_candidates)
                         .await;
+                let correlation = corr_decisions.first().map_or("", |d| d.reason.as_str());
                 if let Some(decision) = corr_decisions.first()
                     && !decision.keep
                 {
@@ -252,7 +254,7 @@ pub async fn alert_loop(
                         kelly_size: accepted.kelly_size,
                         reasoning: signal.reasoning.clone(),
                         end_date: signal.end_date.clone(),
-                        context: Some(signal.context.clone()),
+                        context: Some(signal.bet_context(correlation, true)),
                         strategy: strat.name.clone(),
                         source: source_str.to_string(),
                         url: signal.polymarket_url.clone(),
@@ -284,6 +286,7 @@ pub async fn alert_loop(
                                 &portfolio,
                                 bet_id,
                                 "bet_alert",
+                                Some(strat.max_signals_per_day),
                                 |_, _| None,
                             )
                             .await

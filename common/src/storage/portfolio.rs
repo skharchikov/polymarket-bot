@@ -76,16 +76,52 @@ pub struct BetContext {
     pub fear_greed: String,
     pub book_depth: f64,
     pub news_headlines: Vec<String>,
+    /// Signal details shown on the bet card; absent on bets saved without them.
+    #[serde(default)]
+    pub signal: Option<SignalMeta>,
+}
+
+/// Signal details that only the bet card reads.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SignalMeta {
+    pub volume: f64,
+    /// Likelihood ratio in favour of the side we bet on.
+    pub likelihood_ratio: f64,
+    pub news_count: usize,
+    pub correlation: String,
+    /// Triggered by a live price move.
+    pub price_move: bool,
 }
 
 /// Original trade details from the copied trader — stored for PnL comparison on resolution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CopyRef {
+    /// Display name; older rows append ` | Rank #… | PnL $…`, see [`CopyRef::name`].
     pub trader: String,
     pub wallet: String,
     pub price: f64,
     pub size_usd: f64,
+    #[serde(default)]
+    pub rank: Option<i32>,
+    /// All-time Polymarket PnL in USD.
+    #[serde(default)]
+    pub pnl: Option<f64>,
 }
+
+impl CopyRef {
+    /// The trader's name without any rank / PnL suffix.
+    pub fn name(&self) -> &str {
+        let end = [" | Rank #", " | PnL $"]
+            .iter()
+            .filter_map(|s| self.trader.find(s))
+            .min()
+            .unwrap_or(self.trader.len());
+        &self.trader[..end]
+    }
+}
+
+/// Fee taken from the payout when a bet resolves or is sold.
+pub const EXIT_FEE_PCT: f64 = 0.02;
 
 /// Parameters for placing a new bet.
 pub struct NewBet {
@@ -151,6 +187,41 @@ pub struct Bet {
     pub resolved_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub copy_ref: Option<CopyRef>,
+}
+
+/// The bankroll a bet was placed from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Account {
+    Strategy {
+        bankroll: f64,
+        open: usize,
+        signals_today: usize,
+        max_signals: Option<usize>,
+    },
+    Trader {
+        wins: usize,
+        losses: usize,
+        pnl: f64,
+        bankroll: f64,
+    },
+}
+
+/// What a bet card shows beyond the stored bet; every part is optional.
+#[derive(Debug, Clone, Default)]
+pub struct BetLive {
+    pub yes_price: Option<f64>,
+    pub account: Option<Account>,
+}
+
+impl Bet {
+    pub fn is_copy(&self) -> bool {
+        self.strategy.starts_with("copy:")
+    }
+
+    /// Net PnL if this open bet wins, after both fees.
+    pub fn win_pnl(&self) -> f64 {
+        self.shares * (1.0 - EXIT_FEE_PCT) - self.cost - self.fee_paid
+    }
 }
 
 fn default_strategy() -> String {

@@ -8,7 +8,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use crate::config::CopyTradingConfig;
 use crate::cycles;
 use crate::metrics;
-use crate::scanner::copy_trader::CopyTraderMonitor;
+use crate::scanner::copy_trader::{CopyTraderMonitor, refresh_followed_trader_stats};
 use crate::scanner::leaderboard_cache::{LEADERBOARD_TTL, LeaderboardCache};
 use crate::state::AppState;
 use crate::storage::postgres::PgPortfolio;
@@ -17,6 +17,8 @@ use crate::telegram::screens::ScreenCtx;
 use polymarket_common::telegram::html;
 use polymarket_common::telegram::screen::Viewer;
 use polymarket_common::telegram::update::Update;
+
+const TRADER_STATS_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 /// Prune worker: drains permanently-failed chat_ids from the in-memory queue and
 /// deactivates them. Runs as its own task, fully separate from broadcasting.
@@ -164,6 +166,15 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
         fail_rx,
     ));
 
+    // Keeps rank / PnL on trader lists and copy alerts current.
+    let stats_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            refresh_followed_trader_stats(&stats_state.http, &stats_state.portfolio).await;
+            tokio::time::sleep(TRADER_STATS_INTERVAL).await;
+        }
+    });
+
     // Telegram command polling loop
     let cmd_state = Arc::clone(&state);
     let command_loop = tokio::spawn(async move {
@@ -261,6 +272,17 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
                                     "Failed to reply to command"
                                 );
                             }
+                        }
+                        Update::Text {
+                            chat_id,
+                            from_id,
+                            text,
+                            is_reply,
+                        } => {
+                            crate::telegram::commands::handle_text(
+                                &state, &chat_id, &from_id, &text, is_reply,
+                            )
+                            .await;
                         }
                         Update::Tap {
                             callback_id,

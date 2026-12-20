@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use std::time::{Duration, Instant};
 
 use crate::storage::postgres::{NewCopyTradeEvent, PgPortfolio};
+use polymarket_common::format::chosen_name;
 use polymarket_common::telegram::html;
 
 /// Trades older than this are skipped — price has likely moved too far.
@@ -23,8 +24,8 @@ const STALE_TRADE_SECS: i64 = 300; // 5 minutes
 const DATA_API: &str = "https://data-api.polymarket.com/v2";
 /// Default HTTP timeout for all data-API calls.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// Number of traders shown per period section in the inline leaderboard reply.
-const LEADERBOARD_SECTION_LIMIT: usize = 5;
+/// Number of traders fetched per leaderboard.
+pub const LEADERBOARD_LIMIT: usize = 10;
 /// Max characters of a response body included in error messages.
 const ERROR_BODY_SNIPPET: usize = 300;
 
@@ -211,7 +212,7 @@ fn parse_trader_stats(entry: Option<LeaderboardUserEntry>) -> Option<TraderStats
             .and_then(|r| i32::try_from(r).ok()),
         pnl: e.pnl.unwrap_or(0.0),
         volume: e.volume.unwrap_or(0.0),
-        username: e.user_name.filter(|n| !n.is_empty()),
+        username: e.user_name.and_then(chosen_name),
     })
 }
 
@@ -233,6 +234,57 @@ pub async fn fetch_trader_stats(
     Ok(parse_trader_stats(entry))
 }
 
+/// Refresh the stored leaderboard standing of all followed traders.
+///
+/// Best-effort: failures are logged and that trader keeps the old numbers.
+pub async fn refresh_followed_trader_stats(http: &Client, portfolio: &PgPortfolio) {
+    let traders = match portfolio.get_active_traders().await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(
+                err = format!("{e:#}"),
+                "Failed to load traders for stats refresh"
+            );
+            return;
+        }
+    };
+    let fetches = traders.iter().map(|t| async move {
+        let (all, month) = tokio::join!(
+            fetch_trader_stats(http, &t.proxy_wallet, "ALL"),
+            fetch_trader_stats(http, &t.proxy_wallet, "MONTH"),
+        );
+        (t, all, month)
+    });
+    for (trader, all, month) in join_all(fetches).await {
+        let wallet = &trader.proxy_wallet;
+        let stats = match all {
+            Ok(Some(s)) => s,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(%wallet, err = format!("{e:#}"), "Failed to fetch trader stats");
+                continue;
+            }
+        };
+        let pnl_month = match month {
+            Ok(m) => m.map(|m| m.pnl),
+            Err(e) => {
+                tracing::warn!(%wallet, err = format!("{e:#}"), "Failed to fetch monthly trader stats");
+                trader.pnl_month
+            }
+        };
+        let update = crate::storage::copy_trade::TraderStatsUpdate {
+            rank: stats.rank,
+            pnl: Some(stats.pnl),
+            pnl_month,
+            volume: Some(stats.volume),
+            username: stats.username.as_deref(),
+        };
+        if let Err(e) = portfolio.update_trader_stats(wallet, update).await {
+            tracing::warn!(%wallet, err = format!("{e:#}"), "Failed to save trader stats");
+        }
+    }
+}
+
 /// Fetch a trader's display name via the activity endpoint.
 /// Returns `None` if the request fails or the trader has no activity.
 pub async fn fetch_trader_username(http: &Client, wallet: &str) -> Option<String> {
@@ -249,11 +301,7 @@ pub async fn fetch_trader_username(http: &Client, wallet: &str) -> Option<String
         }
     };
     let name = rows.first()?["name"].as_str()?;
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.to_string())
-    }
+    chosen_name(name.to_string())
 }
 
 /// Fetch the public Polymarket leaderboard for a given time period and return
@@ -271,7 +319,7 @@ pub async fn fetch_leaderboard(
     time_period: &str,
 ) -> Result<Vec<LeaderboardDisplay>> {
     let url = format!(
-        "{DATA_API}/leaderboard?time_period={}&limit=10",
+        "{DATA_API}/leaderboard?time_period={}&limit={LEADERBOARD_LIMIT}",
         v2_period(time_period)
     );
     let entries: Vec<LeaderboardEntry> = get_data(http, "leaderboard", &url)
@@ -289,7 +337,7 @@ pub async fn fetch_leaderboard(
 
     let display = sorted
         .into_iter()
-        .take(LEADERBOARD_SECTION_LIMIT)
+        .take(LEADERBOARD_LIMIT)
         .enumerate()
         .map(|(i, e)| {
             let pnl = e.pnl.unwrap_or(0.0);
@@ -297,7 +345,7 @@ pub async fn fetch_leaderboard(
             let wallet = e.user_id;
             let name = e
                 .user_name
-                .filter(|n| !n.is_empty())
+                .and_then(chosen_name)
                 .unwrap_or_else(|| format!("{}…", &wallet[..8.min(wallet.len())]));
             LeaderboardDisplay {
                 rank: i + 1,
@@ -374,6 +422,11 @@ fn parse_activity_events(events: Vec<ActivityEvent>) -> Vec<TraderTrade> {
         .collect()
 }
 
+/// Whether to act on a trade: an unfollowed trader can only close positions.
+fn should_mirror(followed: bool, side: &str) -> bool {
+    followed || side == "SELL"
+}
+
 // ---------------------------------------------------------------------------
 // Monitor
 // ---------------------------------------------------------------------------
@@ -424,19 +477,20 @@ impl CopyTraderMonitor {
         Ok(trades)
     }
 
-    /// Iterate over all active traders, poll their recent activity in parallel,
+    /// Iterate over all watched traders, poll their recent activity in parallel,
     /// deduplicate against the `copy_trade_events` table, and return unseen trades.
     ///
     /// Each new trade is persisted to `copy_trade_events` before being returned
     /// so subsequent calls within the same run do not emit the same signal twice.
+    /// Unfollowed traders whose bets we still hold only yield their sells.
     #[tracing::instrument(skip(self, portfolio))]
     pub async fn detect_new_trades(&self, portfolio: &PgPortfolio) -> Result<Vec<DetectedTrade>> {
         let traders = portfolio
-            .get_active_traders()
+            .get_watched_traders()
             .await
-            .context("get_active_traders")?;
+            .context("get_watched_traders")?;
 
-        tracing::info!(count = traders.len(), "Polling active traders");
+        tracing::info!(count = traders.len(), "Polling watched traders");
 
         // Poll all traders concurrently.
         let poll_futures = traders.iter().map(|trader| {
@@ -484,6 +538,9 @@ impl CopyTraderMonitor {
             let mut stale_count = 0usize;
 
             for trade in trades {
+                if !should_mirror(trader.active, &trade.side) {
+                    continue;
+                }
                 // Skip trades that are too old — market price has likely moved.
                 let age_secs = (now - trade.timestamp).num_seconds();
                 if age_secs > STALE_TRADE_SECS {
@@ -563,6 +620,14 @@ mod tests {
             volume: pnl * 5.0,
             wallet: wallet.to_string(),
         }
+    }
+
+    #[test]
+    fn unfollowed_traders_only_close_positions() {
+        assert!(should_mirror(true, "BUY"));
+        assert!(should_mirror(true, "SELL"));
+        assert!(should_mirror(false, "SELL"));
+        assert!(!should_mirror(false, "BUY"));
     }
 
     #[test]
@@ -827,7 +892,7 @@ mod tests {
         let http = Client::new();
         let entries = fetch_leaderboard(&http, "ALL").await.unwrap();
         assert!(!entries.is_empty(), "leaderboard should have entries");
-        assert!(entries.len() <= LEADERBOARD_SECTION_LIMIT);
+        assert!(entries.len() <= LEADERBOARD_LIMIT);
         assert_eq!(entries[0].rank, 1);
         assert!(!entries[0].name.is_empty());
         assert!(entries[0].pnl > 0.0);

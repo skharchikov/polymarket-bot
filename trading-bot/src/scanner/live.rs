@@ -17,7 +17,7 @@ use crate::data::models::{GammaMarket, PriceTick};
 use crate::model::features::{MarketFeatures, OrderBookStats};
 use crate::model::sidecar::SidecarClient;
 use crate::rules::{GateInput, MarketReject, SkipSet, check_market, gate};
-use crate::storage::portfolio::{BetContext, BetSide};
+use crate::storage::portfolio::{BetContext, BetSide, SignalMeta};
 use crate::storage::postgres::RejectedSignal;
 
 use super::news::{NewsAggregator, NewsItem, NewsMatch, dedup_news};
@@ -52,16 +52,13 @@ pub struct Signal {
     pub kelly_size: f64,
     pub reasoning: String,
     pub end_date: Option<String>,
-    #[allow(dead_code)] // fed the old alert text; alert cards no longer read it
     pub volume: f64,
     pub polymarket_url: String,
     /// Bayesian prior (market price) before update
     pub prior: f64,
-    /// Combined likelihood ratio from all agents
-    #[allow(dead_code)] // fed the old alert text; alert cards no longer read it
+    /// Likelihood ratio for YES, combined from all agents
     pub combined_lr: f64,
     /// Number of news items matched to this market
-    #[allow(dead_code)] // fed the old alert text; alert cards no longer read it
     pub news_matched_count: usize,
     pub context: BetContext,
     /// Whether this signal came from XGBoost or LLM
@@ -77,6 +74,24 @@ pub struct Signal {
 impl Signal {
     pub fn score(&self) -> f64 {
         self.edge * self.confidence * self.kelly_size
+    }
+
+    /// The bet context to store, with the details the bet card shows.
+    pub fn bet_context(&self, correlation: &str, price_move: bool) -> BetContext {
+        let likelihood_ratio = match self.side {
+            BetSide::No if self.combined_lr > 0.0 => 1.0 / self.combined_lr,
+            _ => self.combined_lr,
+        };
+        BetContext {
+            signal: Some(SignalMeta {
+                volume: self.volume,
+                likelihood_ratio,
+                news_count: self.news_matched_count,
+                correlation: correlation.to_string(),
+                price_move,
+            }),
+            ..self.context.clone()
+        }
     }
 }
 
@@ -1200,6 +1215,7 @@ impl LiveScanner {
                     fear_greed: String::new(),
                     book_depth: c.book_stats.depth,
                     news_headlines,
+                    signal: None,
                 },
                 features: Some(signal_features),
             });
@@ -1468,6 +1484,7 @@ impl LiveScanner {
                     fear_greed: String::new(),
                     book_depth: book_stats.depth,
                     news_headlines,
+                    signal: None,
                 },
                 features: Some(signal_features),
             });
@@ -1612,6 +1629,7 @@ impl LiveScanner {
                 fear_greed: String::new(),
                 book_depth: 0.0,
                 news_headlines: Vec::new(),
+                signal: None,
             },
             features: Some(features),
         }))
@@ -2041,9 +2059,8 @@ mod tests {
 
     // --- Signal::score ---
 
-    #[test]
-    fn test_signal_score() {
-        let signal = Signal {
+    fn sample_signal() -> Signal {
+        Signal {
             market_id: "test".into(),
             question: "Test?".into(),
             side: BetSide::Yes,
@@ -2064,7 +2081,26 @@ mod tests {
             event_slug: None,
             context: BetContext::default(),
             features: None,
-        };
+        }
+    }
+
+    #[test]
+    fn bet_context_states_the_likelihood_ratio_for_our_side() {
+        let mut signal = sample_signal();
+        signal.combined_lr = 0.5;
+        let meta = |s: &Signal| s.bet_context("no overlap", true).signal.unwrap();
+        assert_eq!(meta(&signal).likelihood_ratio, 0.5);
+        signal.side = BetSide::No;
+        let m = meta(&signal);
+        assert_eq!(m.likelihood_ratio, 2.0);
+        assert_eq!((m.volume, m.news_count), (1000.0, 3));
+        assert_eq!(m.correlation, "no overlap");
+        assert!(m.price_move);
+    }
+
+    #[test]
+    fn test_signal_score() {
+        let signal = sample_signal();
         let expected = 0.20 * 0.80 * 0.10;
         assert!((signal.score() - expected).abs() < 1e-9);
     }

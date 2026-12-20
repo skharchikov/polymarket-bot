@@ -389,7 +389,7 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
     let cmd_notifier = Arc::clone(&notifier);
     let cmd_stats = Arc::clone(&stats);
     let cmd_scanner = Arc::clone(&scanner);
-    let cmd_cfg = Arc::clone(&cfg);
+    let cmd_strategies = Arc::clone(&strategies);
     let cmd_start = std::time::Instant::now();
     let command_loop = tokio::spawn(async move {
         loop {
@@ -398,7 +398,7 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
                 let notifier = Arc::clone(&cmd_notifier);
                 let stats = Arc::clone(&cmd_stats);
                 let scanner = Arc::clone(&cmd_scanner);
-                let cfg = Arc::clone(&cmd_cfg);
+                let strategies = Arc::clone(&cmd_strategies);
                 tokio::spawn(async move {
                     match update {
                         Update::Command {
@@ -448,7 +448,7 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
                             let sctx = ScreenCtx {
                                 portfolio: &portfolio,
                                 scanner: &scanner,
-                                cfg: &cfg,
+                                strategies: &strategies,
                                 bot: notifier.bot_kind(),
                                 stats: &stats,
                                 start: cmd_start,
@@ -496,6 +496,7 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
                                 }
                             }
                         }
+                        Update::Text { .. } => {}
                         Update::Tap {
                             callback_id,
                             chat_id,
@@ -506,7 +507,7 @@ pub async fn run_live(cfg: Arc<AppConfig>) -> Result<()> {
                             let sctx = ScreenCtx {
                                 portfolio: &portfolio,
                                 scanner: &scanner,
-                                cfg: &cfg,
+                                strategies: &strategies,
                                 bot: notifier.bot_kind(),
                                 stats: &stats,
                                 start: cmd_start,

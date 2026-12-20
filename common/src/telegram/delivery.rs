@@ -8,7 +8,7 @@ use super::cards::{bet_card, close_text};
 use super::keyboard::{Button, Keyboard};
 use super::notifier::{SendError, TelegramNotifier};
 use super::screen::{Screen, Viewer};
-use crate::storage::portfolio::Bet;
+use crate::storage::portfolio::{Bet, BetLive};
 use crate::storage::postgres::{PgPortfolio, ResolvedBet};
 
 /// Pair every recipient with its recorded card message id, if any.
@@ -21,17 +21,6 @@ pub fn plan_close(recipients: &[String], cards: &[(String, i64)]) -> Vec<(String
             (r.clone(), card)
         })
         .collect()
-}
-
-/// The stamped (resolved) card keeps only the link button: a closed card
-/// has nothing left to expand.
-fn stamped_card(bet: &Bet) -> Screen {
-    let mut screen = bet_card(bet, false, true);
-    for row in &mut screen.keyboard.rows {
-        row.retain(|b| matches!(b, Button::Url { .. }));
-    }
-    screen.keyboard.rows.retain(|r| !r.is_empty());
-    screen
 }
 
 /// 40 ms between API calls keeps mass sends at or under 25 msg/s.
@@ -53,11 +42,13 @@ fn recipients(owner: &str, subs: &[(String, Option<String>)]) -> Vec<String> {
 /// Send the bet card for `bet_id` to the owner and subscribers, record the
 /// delivered message ids under `(notifier.bot_kind(), kind, bet_id)`, and
 /// return the chats that permanently failed (caller prunes them).
+/// `max_signals` is the strategy's daily limit, shown on the card.
 pub async fn broadcast_bet_alert(
     notifier: &TelegramNotifier,
     portfolio: &PgPortfolio,
     bet_id: i32,
     kind: &str,
+    max_signals: Option<usize>,
     extra: impl Fn(&Bet, &Viewer) -> Option<Vec<Button>>,
 ) -> Result<Vec<String>> {
     let Some(bet) = portfolio.bet_by_id(bet_id).await? else {
@@ -65,9 +56,13 @@ pub async fn broadcast_bet_alert(
     };
     let bot = notifier.bot_kind().to_string();
     let subs = portfolio.telegram_subscribers(&bot).await?;
+    let live = BetLive {
+        yes_price: None,
+        account: portfolio.bet_account(&bet, max_signals).await,
+    };
     let resp = notifier
         .broadcast_card(&subs, |viewer| {
-            let mut screen = bet_card(&bet, false, true);
+            let mut screen = bet_card(&bet, false, true, &live);
             if let Some(buttons) = extra(&bet, viewer) {
                 screen.keyboard = std::mem::take(&mut screen.keyboard).row(buttons);
             }
@@ -133,10 +128,17 @@ pub async fn deliver_close(
         );
         None
     });
-    let stamped = bet.as_ref().map(stamped_card);
+    let stamped = bet
+        .as_ref()
+        .map(|b| bet_card(b, false, true, &BetLive::default()));
+    let trader = bet
+        .as_ref()
+        .and_then(|b| b.copy_ref.as_ref())
+        .map(|c| c.name());
     let result = Screen {
-        text: close_text(r, exit_price, extra),
+        text: close_text(r, trader, exit_price, extra),
         keyboard: Keyboard::new(),
+        footer: true,
     };
 
     let mut failed = Vec::new();
@@ -192,43 +194,6 @@ mod tests {
                 ("3".to_string(), Some(30)),
             ]
         );
-    }
-
-    #[test]
-    fn stamped_card_keeps_only_url_button() {
-        let bet = Bet {
-            id: 5,
-            market_id: "m".into(),
-            question: "q".into(),
-            side: crate::storage::portfolio::BetSide::Yes,
-            entry_price: 0.4,
-            slipped_price: 0.41,
-            shares: 10.0,
-            cost: 4.1,
-            fee_paid: 0.0,
-            estimated_prob: 0.5,
-            confidence: 0.5,
-            edge: 0.1,
-            kelly_size: 0.05,
-            reasoning: String::new(),
-            end_date: None,
-            context: None,
-            strategy: "balanced".into(),
-            source: "xgboost".into(),
-            url: "https://polymarket.com/e/x".into(),
-            event_slug: None,
-            placed_at: chrono::Utc::now(),
-            resolved: true,
-            won: Some(true),
-            pnl: Some(1.0),
-            resolved_at: None,
-            copy_ref: None,
-        };
-        let s = stamped_card(&bet);
-        let buttons: Vec<&Button> = s.keyboard.rows.iter().flatten().collect();
-        assert_eq!(buttons.len(), 1);
-        assert!(matches!(buttons[0], Button::Url { .. }));
-        assert!(s.text.contains("WON"));
     }
 
     #[test]

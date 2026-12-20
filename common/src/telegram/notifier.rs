@@ -64,7 +64,7 @@ impl BotKind {
     }
 }
 
-/// Disclaimer appended to the last chunk of every message (HTML).
+/// Disclaimer for messages about bets (HTML).
 const FOOTER: &str = "\n\n<i>This is not financial advice. Do your own research.</i>";
 
 /// Result of a card broadcast: `(chat_id, message_id)` delivered, and chats
@@ -89,11 +89,13 @@ pub(crate) fn is_not_modified(body: &str) -> bool {
         .unwrap_or_else(|| body.contains("message is not modified"))
 }
 
-/// Card text + footer, truncated (with a trailing `…`) to fit in 4096 chars.
-pub(crate) fn card_text(text: &str) -> String {
-    let budget = TELEGRAM_MAX_CHARS - FOOTER.chars().count();
+/// Card text with its optional footer, truncated (with a trailing `…`) to fit
+/// in 4096 chars.
+pub(crate) fn card_text(text: &str, footer: bool) -> String {
+    let footer = if footer { FOOTER } else { "" };
+    let budget = TELEGRAM_MAX_CHARS - footer.chars().count();
     if text.chars().count() <= budget {
-        return format!("{text}{FOOTER}");
+        return format!("{text}{footer}");
     }
     let mut t: String = text.chars().take(budget - 1).collect();
     // Lines are tag-balanced, so cutting at a newline never leaves an open pair.
@@ -114,13 +116,13 @@ pub(crate) fn card_text(text: &str) -> String {
     }
     t.truncate(cut);
     t.push('…');
-    format!("{t}{FOOTER}")
+    format!("{t}{footer}")
 }
 
 fn card_body(chat_id: &str, screen: &Screen) -> serde_json::Value {
     let mut body = serde_json::json!({
         "chat_id": chat_id,
-        "text": card_text(&screen.text),
+        "text": card_text(&screen.text, screen.footer),
         "parse_mode": "HTML",
         "link_preview_options": {"is_disabled": true},
     });
@@ -221,6 +223,22 @@ impl TelegramNotifier {
             .ok_or_else(|| SendError::Transient(format!("missing message_id in response: {json}")))
     }
 
+    /// Ask a question that opens the reply box with `placeholder` in it.
+    pub async fn send_prompt(
+        &self,
+        chat_id: &str,
+        text: &str,
+        placeholder: &str,
+    ) -> std::result::Result<(), SendError> {
+        let body = serde_json::json!({
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "reply_markup": {"force_reply": true, "input_field_placeholder": placeholder},
+        });
+        self.post_card("sendMessage", &body).await.map(|_| ())
+    }
+
     /// Edit a card in place. "message is not modified" counts as success.
     pub async fn edit_card(
         &self,
@@ -279,21 +297,13 @@ impl TelegramNotifier {
 
     pub async fn send_to(&self, chat_id: &str, message: &str) -> Result<()> {
         let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
-        let chunks = split_message(message, 4096 - FOOTER.len());
-
-        for (i, chunk) in chunks.iter().enumerate() {
-            let text = if i == chunks.len() - 1 {
-                format!("{chunk}{FOOTER}")
-            } else {
-                chunk.to_string()
-            };
-
+        for chunk in split_message(message, TELEGRAM_MAX_CHARS) {
             let resp = self
                 .client
                 .post(&url)
                 .json(&SendMessagePayload {
                     chat_id,
-                    text: &text,
+                    text: &chunk,
                     parse_mode: "HTML",
                     disable_web_page_preview: true,
                 })
@@ -632,12 +642,12 @@ mod tests {
             "x".repeat(budget - 1 - 5),
             r#"<a href="https://x">link</a>"#.repeat(5)
         );
-        let t = card_text(&text);
+        let t = card_text(&text, true);
         let body = t.strip_suffix(FOOTER).unwrap();
         assert!(body.ends_with('…'));
         assert!(!body.contains('<'), "{body}");
         let amp = format!("{}&amp;&amp;&amp;", "x".repeat(budget - 1 - 2));
-        let t = card_text(&amp);
+        let t = card_text(&amp, true);
         assert!(!t.strip_suffix(FOOTER).unwrap().contains('&'));
     }
 
@@ -671,7 +681,7 @@ mod tests {
         for pad in 0..20 {
             let text = format!("{}{}", "p".repeat(pad), "<code>x</code> line\n".repeat(400));
             assert!(text.chars().count() > TELEGRAM_MAX_CHARS);
-            let t = card_text(&text);
+            let t = card_text(&text, true);
             assert_eq!(
                 t.matches("<code>").count(),
                 t.matches("</code>").count(),
@@ -693,12 +703,19 @@ mod tests {
     #[test]
     fn card_text_truncates_with_ellipsis_and_footer() {
         let long = "x".repeat(5000);
-        let t = card_text(&long);
+        let t = card_text(&long, true);
         assert_eq!(t.chars().count(), 4096);
         assert!(t.ends_with(FOOTER));
         assert!(t.trim_end_matches(FOOTER).ends_with('…'));
-        let short = card_text("hi");
+        let short = card_text("hi", true);
         assert_eq!(short, format!("hi{FOOTER}"));
+    }
+
+    #[test]
+    fn card_text_without_footer_uses_the_whole_budget() {
+        assert_eq!(card_text("hi", false), "hi");
+        let full = "a".repeat(TELEGRAM_MAX_CHARS);
+        assert_eq!(card_text(&full, false), full);
     }
 
     #[test]

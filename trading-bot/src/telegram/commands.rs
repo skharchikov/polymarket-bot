@@ -6,7 +6,6 @@ use polymarket_common::telegram::screen::Viewer;
 use super::notifier::TelegramNotifier;
 use super::routes::Route;
 use super::screens::{BetMissing, ScreenCtx, render};
-use crate::strategy::StrategyProfile;
 
 /// Map a typed command to the screen it opens; `None` for unknown commands.
 pub fn command_route(cmd: &str) -> Option<Route> {
@@ -69,10 +68,7 @@ pub async fn handle_tap(
         }
         | Route::Resume { strategy } => {
             let paused = matches!(route, Route::Pause { .. });
-            if !StrategyProfile::from_config(ctx.cfg)
-                .iter()
-                .any(|p| &p.name == strategy)
-            {
+            if !ctx.strategies.iter().any(|p| &p.name == strategy) {
                 return toast(notifier, callback_id, Some(OUTDATED)).await;
             }
             if let Err(e) = ctx.portfolio.set_strategy_paused(strategy, paused).await {

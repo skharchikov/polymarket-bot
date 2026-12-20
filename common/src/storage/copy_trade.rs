@@ -61,16 +61,39 @@ impl PgPortfolio {
 
     /// Return all traders with `active = true`.
     pub async fn get_active_traders(&self) -> Result<Vec<FollowedTrader>> {
-        let rows: Vec<FollowedTraderRow> = sqlx::query_as(
-            "SELECT id, proxy_wallet, username, source, rank, pnl, pnl_month, volume, win_rate, \
-                    added_at, last_checked_at, active \
-             FROM followed_traders \
-             WHERE active = TRUE \
+        self.fetch_traders("WHERE active = TRUE ORDER BY rank ASC NULLS LAST")
+            .await
+            .context("get_active_traders")
+    }
+
+    /// Traders we used to follow, most recently added first.
+    pub async fn get_past_traders(&self) -> Result<Vec<FollowedTrader>> {
+        self.fetch_traders("WHERE active = FALSE ORDER BY added_at DESC")
+            .await
+            .context("get_past_traders")
+    }
+
+    /// Traders to poll: everyone followed, plus unfollowed ones whose bets we
+    /// still hold and must sell when they do.
+    pub async fn get_watched_traders(&self) -> Result<Vec<FollowedTrader>> {
+        self.fetch_traders(
+            "WHERE active = TRUE OR EXISTS ( \
+               SELECT 1 FROM bets b WHERE b.resolved = FALSE \
+                 AND b.strategy = 'copy:' || LEFT(followed_traders.proxy_wallet, 8)) \
              ORDER BY rank ASC NULLS LAST",
         )
-        .fetch_all(&self.pool)
         .await
-        .context("get_active_traders")?;
+        .context("get_watched_traders")
+    }
+
+    async fn fetch_traders(&self, filter: &'static str) -> Result<Vec<FollowedTrader>> {
+        let rows: Vec<FollowedTraderRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT id, proxy_wallet, username, source, rank, pnl, pnl_month, volume, win_rate, \
+                    added_at, last_checked_at, active \
+             FROM followed_traders {filter}"
+        )))
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.into_iter().map(|r| r.into_trader()).collect())
     }
 
@@ -179,12 +202,12 @@ impl PgPortfolio {
         Ok(row.is_some())
     }
 
-    /// Look up a single followed trader by wallet address.
+    /// Look up a single trader by wallet address, ignoring letter case.
     pub async fn get_trader_by_wallet(&self, wallet: &str) -> Result<Option<FollowedTrader>> {
         let row: Option<FollowedTraderRow> = sqlx::query_as(
             "SELECT id, proxy_wallet, username, source, rank, pnl, pnl_month, volume, win_rate, \
                     added_at, last_checked_at, active \
-             FROM followed_traders WHERE proxy_wallet = $1",
+             FROM followed_traders WHERE LOWER(proxy_wallet) = LOWER($1)",
         )
         .bind(wallet)
         .fetch_optional(&self.pool)
@@ -204,27 +227,24 @@ impl PgPortfolio {
 
         let wins = rows.iter().filter(|(w, _)| *w == Some(true)).count();
         let losses = rows.iter().filter(|(w, _)| *w == Some(false)).count();
-        let pnl: f64 = rows.iter().filter_map(|(_, p)| *p).sum();
+        // An empty f64 `sum` is -0.0, which would print as "-0.00".
+        let pnl = rows.iter().filter_map(|(_, p)| *p).fold(0.0, |a, p| a + p);
         Ok((wins, losses, pnl))
     }
 
-    /// Fetch per-trader stats rows for all active traders.
-    ///
-    /// Returns the structured [`TraderRow`] values alongside the raw open bets
-    /// so callers can reuse the already-fetched data without a second DB round-trip.
-    async fn collect_trader_rows(&self) -> Result<(Vec<crate::format::TraderRow>, Vec<Bet>)> {
-        let traders = self.get_active_traders().await?;
-        // Best-effort: open-bet fetch failures show 0 open bets rather than
-        // failing the whole command (matches pre-refactor `/traders` behaviour).
-        let open_bets = self.open_bets().await.unwrap_or_default();
-        // Precompute open-bet counts per strategy in one pass (O(open_bets)).
+    /// Build the stats row of each trader, counting their bets in `open_bets`.
+    pub async fn rows_for(
+        &self,
+        traders: &[FollowedTrader],
+        open_bets: &[Bet],
+    ) -> Vec<crate::format::TraderRow> {
         let open_by_strat: HashMap<&str, usize> =
             open_bets.iter().fold(HashMap::new(), |mut acc, b| {
                 *acc.entry(b.strategy.as_str()).or_insert(0) += 1;
                 acc
             });
         let mut rows = Vec::with_capacity(traders.len());
-        for t in &traders {
+        for t in traders {
             let short = &t.proxy_wallet[..8.min(t.proxy_wallet.len())];
             let name = t.username.as_deref().unwrap_or(short).to_string();
             let strat = format!("copy:{short}");
@@ -247,12 +267,14 @@ impl PgPortfolio {
                 open: open_count,
             });
         }
-        Ok((rows, open_bets))
+        rows
     }
 
     /// Build aggregate copy-trading stats for the /stats command.
     pub async fn stats_summary_copy(&self) -> Result<String> {
-        let (trader_rows, open_bets) = self.collect_trader_rows().await?;
+        let traders = self.get_active_traders().await?;
+        let open_bets = self.open_bets().await.unwrap_or_default();
+        let trader_rows = self.rows_for(&traders, &open_bets).await;
 
         let total_bankroll: f64 = trader_rows.iter().map(|r| r.bankroll).sum();
         let total_starting: f64 = trader_rows.iter().map(|r| r.starting_bankroll).sum();
@@ -286,16 +308,5 @@ impl PgPortfolio {
         };
 
         Ok(crate::format::format_copy_stats(&data))
-    }
-
-    /// Per-trader W/L, PnL, bankroll and open-copy counts for all active traders.
-    pub async fn trader_rows(&self) -> Result<Vec<crate::format::TraderRow>> {
-        Ok(self.collect_trader_rows().await?.0)
-    }
-
-    /// Build a summary of followed traders for the /traders command.
-    pub async fn traders_summary(&self) -> Result<String> {
-        let (rows, _) = self.collect_trader_rows().await?;
-        Ok(crate::format::format_traders(&rows))
     }
 }

@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
-use super::portfolio::{Bet, BetContext, BetSide, CopyRef, NewBet};
+use super::portfolio::{Account, Bet, BetContext, BetLive, BetSide, CopyRef, EXIT_FEE_PCT, NewBet};
 use crate::telegram::html;
 
 /// A signal that was evaluated but didn't pass the scanner gate.
@@ -473,72 +473,76 @@ impl PgPortfolio {
         Ok(crate::format::format_stats(&stats_data))
     }
 
-    /// Build a summary of open ML bets for /open command.
-    #[tracing::instrument(skip(self))]
-    pub async fn open_bets_summary(&self) -> Result<String> {
-        self.open_bets_summary_filtered(false).await
-    }
-
-    /// Build a summary of open copy-trade positions for /positions command.
-    #[tracing::instrument(skip(self))]
-    pub async fn open_copy_summary(&self) -> Result<String> {
-        self.open_bets_summary_filtered(true).await
-    }
-
-    /// Current YES price for one market (same 5 s-timeout Gamma lookup the
-    /// open-bets summary uses). `None` when the lookup fails.
-    pub async fn current_yes_price(&self, market_id: &str) -> Option<f64> {
+    /// Current YES prices for `bets`, in order; `None` where the lookup fails.
+    pub async fn yes_prices(&self, bets: &[Bet]) -> Vec<Option<f64>> {
         use crate::data::models::fetch_yes_prices;
-        let http = reqwest::Client::builder()
+        if bets.is_empty() {
+            return Vec::new();
+        }
+        let Ok(http) = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
             .build()
-            .ok()?;
-        fetch_yes_prices(&http, &[market_id]).await.pop().flatten()
+        else {
+            return vec![None; bets.len()];
+        };
+        let ids: Vec<&str> = bets.iter().map(|b| b.market_id.as_str()).collect();
+        fetch_yes_prices(&http, &ids).await
     }
 
-    async fn open_bets_summary_filtered(&self, copy_only: bool) -> Result<String> {
-        use crate::data::models::fetch_yes_prices;
-        use crate::format::{self, OpenBetView};
-
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()?;
-        let all_open = self.open_bets().await?;
-        let open: Vec<_> = all_open
-            .iter()
-            .filter(|b| b.strategy.starts_with("copy:") == copy_only)
-            .collect();
-
-        let empty_msg = if copy_only {
-            "📭 No open copy-trade positions"
-        } else {
-            "📭 No open model positions"
-        };
-        if open.is_empty() {
-            return Ok(empty_msg.to_string());
+    /// Live extras for a bet card. A resolved bet gets none.
+    ///
+    /// `max_signals` is the strategy's daily limit (ignored for copies).
+    pub async fn bet_live(&self, bet: &Bet, max_signals: Option<usize>) -> BetLive {
+        if bet.resolved {
+            return BetLive::default();
         }
+        let (prices, account) = tokio::join!(
+            self.yes_prices(std::slice::from_ref(bet)),
+            self.bet_account(bet, max_signals)
+        );
+        BetLive {
+            yes_price: prices.into_iter().next().flatten(),
+            account,
+        }
+    }
 
-        let ids: Vec<&str> = open.iter().map(|b| b.market_id.as_str()).collect();
-        let prices = fetch_yes_prices(&http, &ids).await;
-
-        let views: Vec<OpenBetView> = open
-            .iter()
-            .zip(prices)
-            .map(|(bet, yes_price)| {
-                let poly_url = if bet.url.is_empty() {
-                    None
-                } else {
-                    Some(bet.url.clone())
-                };
-                OpenBetView {
-                    bet,
-                    current_yes_price: yes_price,
-                    poly_url,
-                }
+    /// The bankroll behind `bet`; `None` (logged) when it cannot be loaded.
+    pub async fn bet_account(&self, bet: &Bet, max_signals: Option<usize>) -> Option<Account> {
+        let load = async {
+            let bankroll = self.strategy_bankroll(&bet.strategy).await?;
+            if bet.is_copy() {
+                let (wins, losses, pnl) = self.copy_trader_record(&bet.strategy).await?;
+                return anyhow::Ok(Account::Trader {
+                    wins,
+                    losses,
+                    pnl,
+                    bankroll,
+                });
+            }
+            let (open,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM bets WHERE strategy = $1 AND resolved = false",
+            )
+            .bind(&bet.strategy)
+            .fetch_one(&self.pool)
+            .await?;
+            Ok(Account::Strategy {
+                bankroll,
+                open: open as usize,
+                signals_today: self.strategy_signals_today(&bet.strategy).await?,
+                max_signals,
             })
-            .collect();
-
-        Ok(format::format_open_bets(&views, false))
+        };
+        match load.await {
+            Ok(a) => Some(a),
+            Err(e) => {
+                tracing::warn!(
+                    err = format!("{e:#}"),
+                    bet_id = bet.id,
+                    "Failed to load bet account"
+                );
+                None
+            }
+        }
     }
 
     /// Fetch live unrealized PnL and exposure, split into (ml, copy) tuples of (unrealized, exposure).
@@ -1104,9 +1108,8 @@ impl PgPortfolio {
             BetSide::No => !yes_won,
         };
 
-        let fee_pct = 0.02;
         let gross_payout = if bet_won { shares } else { 0.0 };
-        let exit_fee = gross_payout * fee_pct;
+        let exit_fee = gross_payout * EXIT_FEE_PCT;
         let net_payout = gross_payout - exit_fee;
         // PnL includes both entry and exit fees for accurate accounting
         let pnl = net_payout - cost - entry_fee;
@@ -1239,9 +1242,8 @@ impl PgPortfolio {
 
         // Selling shares at current market price
         let sell_price = side.price_from_yes(current_yes_price);
-        let fee_pct = 0.02;
         let gross_payout = r.shares * sell_price;
-        let exit_fee = gross_payout * fee_pct;
+        let exit_fee = gross_payout * EXIT_FEE_PCT;
         let net_payout = gross_payout - exit_fee;
         let pnl = net_payout - r.cost - r.fee_paid;
 
@@ -1767,7 +1769,7 @@ impl FollowedTraderRow {
         FollowedTrader {
             id: self.id,
             proxy_wallet: self.proxy_wallet,
-            username: self.username,
+            username: self.username.and_then(crate::format::chosen_name),
             source: self.source,
             rank: self.rank,
             pnl: self.pnl,

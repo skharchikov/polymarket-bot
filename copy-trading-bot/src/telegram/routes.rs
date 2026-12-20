@@ -9,31 +9,59 @@ use crate::scanner::leaderboard_cache::Period;
 pub enum Origin {
     Lb(Period),
     Followed,
+    Past,
     Digest,
+    /// A bet card; `alert` as in [`Route::Bet`].
+    Bet {
+        id: i32,
+        alert: bool,
+    },
 }
 
 impl Origin {
-    /// Callback code: `ld|lm|la|f|g`.
-    pub fn code(self) -> &'static str {
+    /// Callback code: `ld|lm|la|f|p|g`, or `a<id>` / `b<id>` for a bet card
+    /// that is / is not a pushed alert.
+    pub fn code(self) -> String {
         match self {
-            Origin::Lb(Period::Day) => "ld",
-            Origin::Lb(Period::Month) => "lm",
-            Origin::Lb(Period::All) => "la",
-            Origin::Followed => "f",
-            Origin::Digest => "g",
+            Origin::Lb(p) => format!("l{}", p.code()),
+            Origin::Followed => "f".to_string(),
+            Origin::Past => "p".to_string(),
+            Origin::Digest => "g".to_string(),
+            Origin::Bet { id, alert: true } => format!("a{id}"),
+            Origin::Bet { id, alert: false } => format!("b{id}"),
         }
     }
 
     pub fn from_code(code: &str) -> Option<Origin> {
         match code {
-            "ld" => Some(Origin::Lb(Period::Day)),
-            "lm" => Some(Origin::Lb(Period::Month)),
-            "la" => Some(Origin::Lb(Period::All)),
-            "f" => Some(Origin::Followed),
-            "g" => Some(Origin::Digest),
-            _ => None,
+            "f" => return Some(Origin::Followed),
+            "p" => return Some(Origin::Past),
+            "g" => return Some(Origin::Digest),
+            _ => {}
         }
+        if let Some(p) = code.strip_prefix('l') {
+            return Period::from_code(p).map(Origin::Lb);
+        }
+        let (alert, id) = match code.strip_prefix('a') {
+            Some(id) => (true, id),
+            None => (false, code.strip_prefix('b')?),
+        };
+        Some(Origin::Bet {
+            id: id.parse().ok()?,
+            alert,
+        })
     }
+}
+
+/// First wallet address in `text` (bare or inside a profile link), lower-cased.
+pub fn find_wallet(text: &str) -> Option<String> {
+    text.match_indices("0x").find_map(|(i, _)| {
+        let hex: String = text[i + 2..]
+            .chars()
+            .take_while(char::is_ascii_hexdigit)
+            .collect();
+        (hex.len() == 40).then(|| format!("0x{}", hex.to_lowercase()))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +78,10 @@ pub enum Route {
         alert: bool,
     },
     Traders,
+    PastTraders,
+    Digest,
+    /// Ask for a wallet address to look up.
+    FollowPrompt,
     Leaderboard(Period),
     Trader {
         wallet: String,
@@ -89,19 +121,22 @@ impl Route {
                 alert,
             } => cards::bet_route_data(*id, *expanded, *alert),
             Route::Traders => callback::encode(&["trs"]),
+            Route::PastTraders => callback::encode(&["past"]),
+            Route::Digest => callback::encode(&["dg"]),
+            Route::FollowPrompt => callback::encode(&["ask"]),
             Route::Leaderboard(p) => callback::encode(&["lb", p.code()]),
-            Route::Trader { wallet, from } => callback::encode(&["tr", wallet, from.code()]),
-            Route::Positions { wallet, from } => callback::encode(&["pos", wallet, from.code()]),
-            Route::Follow { wallet, from } => callback::encode(&["fo", wallet, from.code()]),
+            Route::Trader { wallet, from } => callback::encode(&["tr", wallet, &from.code()]),
+            Route::Positions { wallet, from } => callback::encode(&["pos", wallet, &from.code()]),
+            Route::Follow { wallet, from } => callback::encode(&["fo", wallet, &from.code()]),
             Route::Unfollow {
                 wallet,
                 from,
                 confirm,
             } => {
                 if *confirm {
-                    callback::encode(&["uf", wallet, from.code(), "c"])
+                    callback::encode(&["uf", wallet, &from.code(), "c"])
                 } else {
-                    callback::encode(&["uf", wallet, from.code()])
+                    callback::encode(&["uf", wallet, &from.code()])
                 }
             }
             Route::Admin => callback::encode(&["admin"]),
@@ -138,6 +173,9 @@ impl Route {
                 alert: true,
             }),
             ["trs"] => Some(Route::Traders),
+            ["past"] => Some(Route::PastTraders),
+            ["dg"] => Some(Route::Digest),
+            ["ask"] => Some(Route::FollowPrompt),
             ["lb", p] => Some(Route::Leaderboard(Period::from_code(p)?)),
             ["tr", w, o] if valid_wallet(w) => Some(Route::Trader {
                 wallet: w.to_string(),
@@ -170,7 +208,11 @@ impl Route {
     pub fn is_owner_only(&self) -> bool {
         matches!(
             self,
-            Route::Follow { .. } | Route::Unfollow { .. } | Route::Admin | Route::Subscribers
+            Route::Follow { .. }
+                | Route::Unfollow { .. }
+                | Route::FollowPrompt
+                | Route::Admin
+                | Route::Subscribers
         )
     }
 }
@@ -208,6 +250,9 @@ mod tests {
                 alert: true,
             },
             Route::Traders,
+            Route::PastTraders,
+            Route::Digest,
+            Route::FollowPrompt,
             Route::Admin,
             Route::Subscribers,
         ];
@@ -219,7 +264,16 @@ mod tests {
             Origin::Lb(Period::Month),
             Origin::Lb(Period::All),
             Origin::Followed,
+            Origin::Past,
             Origin::Digest,
+            Origin::Bet {
+                id: i32::MAX,
+                alert: true,
+            },
+            Origin::Bet {
+                id: 7,
+                alert: false,
+            },
         ] {
             let wallet = WALLET.to_string();
             v.push(Route::Trader {
@@ -257,11 +311,14 @@ mod tests {
     fn longest_encoding_fits_64_bytes() {
         let longest = Route::Unfollow {
             wallet: WALLET.into(),
-            from: Origin::Lb(Period::All),
+            from: Origin::Bet {
+                id: i32::MAX,
+                alert: true,
+            },
             confirm: true,
         }
         .to_data();
-        assert_eq!(longest, format!("v1:uf:{WALLET}:la:c"));
+        assert_eq!(longest, format!("v1:uf:{WALLET}:a2147483647:c"));
         assert!(longest.len() <= 64, "{}", longest.len());
         for r in all() {
             assert!(r.to_data().len() <= 64, "{r:?}");
@@ -320,6 +377,22 @@ mod tests {
     }
 
     #[test]
+    fn finds_wallets_in_free_text() {
+        let want = Some(WALLET.to_string());
+        assert_eq!(find_wallet(WALLET), want);
+        assert_eq!(
+            find_wallet(
+                " https://polymarket.com/profile/0x1234567890ABCDEF1234567890abcdef12345678?tab=x"
+            ),
+            want
+        );
+        assert_eq!(find_wallet(&format!("0x12 then {WALLET}")), want);
+        assert_eq!(find_wallet(&format!("{WALLET}ff")), None);
+        assert_eq!(find_wallet("0xé"), None);
+        assert_eq!(find_wallet("hello"), None);
+    }
+
+    #[test]
     fn bad_data_is_none() {
         for d in [
             "v1:nope",
@@ -330,6 +403,8 @@ mod tests {
             "v1:tr:0x1234567890abcdef1234567890abcdef12345678",
             "v1:tr:0x1234567890abcdef1234567890abcdef12345678:zz",
             "v1:tr::f",
+            "v1:tr:0x1234567890abcdef1234567890abcdef12345678:a",
+            "v1:tr:0x1234567890abcdef1234567890abcdef12345678:bx",
             "v1:tr:0xnothex:f",
             "v1:uf:0xzz34567890abcdef1234567890abcdef12345678:f:c",
             "v1:uf:0x1234567890abcdef1234567890abcdef12345678:f:x",
@@ -360,12 +435,15 @@ mod tests {
             .is_owner_only()
         );
         assert!(Route::Follow { wallet: w(), from }.is_owner_only());
+        assert!(Route::FollowPrompt.is_owner_only());
         assert!(Route::Admin.is_owner_only());
         assert!(Route::Subscribers.is_owner_only());
         for r in [
             Route::Home,
             Route::Stats,
             Route::Traders,
+            Route::PastTraders,
+            Route::Digest,
             Route::Copies { page: 0 },
             Route::Leaderboard(Period::Day),
             Route::Trader { wallet: w(), from },

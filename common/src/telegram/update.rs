@@ -11,6 +11,14 @@ pub enum Update {
         first_name: Option<String>,
         text: String,
     },
+    /// A text message that is not a command.
+    Text {
+        chat_id: String,
+        from_id: String,
+        text: String,
+        /// Sent as a reply to another message.
+        is_reply: bool,
+    },
     /// An inline-button tap (`callback_query`).
     Tap {
         callback_id: String,
@@ -64,7 +72,14 @@ pub fn orphan_callback_ids(json: &serde_json::Value) -> Vec<String> {
 fn parse_message(msg: &serde_json::Value) -> Option<Update> {
     let text = msg["text"].as_str()?;
     let chat_id = msg["chat"]["id"].as_i64()?.to_string();
-    let cmd = text.strip_prefix('/')?;
+    let Some(cmd) = text.strip_prefix('/') else {
+        return Some(Update::Text {
+            chat_id,
+            from_id: msg["from"]["id"].as_i64()?.to_string(),
+            text: text.to_string(),
+            is_reply: msg["reply_to_message"].is_object(),
+        });
+    };
     let cmd = cmd.split_whitespace().next().unwrap_or("");
     // Strip @bot_name suffix (e.g. /stats@MyBot)
     let cmd = cmd.split('@').next().unwrap_or(cmd);
@@ -100,6 +115,26 @@ fn parse_tap(cq: &serde_json::Value) -> Option<Update> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn plain_text_becomes_text_with_reply_flag() {
+        let msg = |reply: bool| {
+            let mut m = json!({"chat": {"id": 42}, "from": {"id": 7}, "text": "0xabc"});
+            if reply {
+                m["reply_to_message"] = json!({"message_id": 1});
+            }
+            json!({"result": [{"update_id": 1, "message": m}]})
+        };
+        for is_reply in [true, false] {
+            let want = Update::Text {
+                chat_id: "42".into(),
+                from_id: "7".into(),
+                text: "0xabc".into(),
+                is_reply,
+            };
+            assert_eq!(parse_updates(&msg(is_reply)).0, vec![want]);
+        }
+    }
 
     #[test]
     fn parses_command_tap_and_ignores_plain_text() {

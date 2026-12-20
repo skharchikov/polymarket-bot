@@ -7,10 +7,9 @@ use crate::scanner::copy_trader::fetch_trader_username;
 use crate::signal::SignalSource;
 use crate::state::AppState;
 use crate::storage::portfolio::{BetSide, CopyRef, NewBet};
-use crate::telegram::routes::{Origin, Route};
+use crate::telegram::screens;
 use polymarket_common::telegram::delivery;
 use polymarket_common::telegram::html;
-use polymarket_common::telegram::keyboard::Button;
 
 /// Default bankroll for a newly followed trader.
 pub const COPY_TRADER_STARTING_BANKROLL: f64 = 1000.0;
@@ -342,10 +341,16 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
             event_slug: market.event_slug().map(String::from),
             features: None,
             copy_ref: Some(CopyRef {
-                trader: trader_display.clone(),
+                trader: trader
+                    .as_ref()
+                    .and_then(|t| t.username.as_deref())
+                    .unwrap_or(wallet_short)
+                    .to_string(),
                 wallet: dt.trader_wallet.clone(),
                 price: trade.price,
                 size_usd: trade.size_usd,
+                rank: trader.as_ref().and_then(|t| t.rank),
+                pnl: trader.as_ref().and_then(|t| t.pnl),
             }),
             category: None,
         };
@@ -371,23 +376,13 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
                 metrics::record_bankroll(&strategy_name, new_bankroll);
                 metrics::record_open_bets(open_count as u64);
 
-                let wallet = dt.trader_wallet.clone();
-                let trader_btn = format!("👤 {}", trader_display);
                 match delivery::broadcast_bet_alert(
                     &state.notifier,
                     portfolio,
                     bet_id,
                     "copy_alert",
-                    |_, _| {
-                        Some(vec![Button::cb(
-                            trader_btn.clone(),
-                            Route::Trader {
-                                wallet: wallet.clone(),
-                                from: Origin::Followed,
-                            }
-                            .to_data(),
-                        )])
-                    },
+                    None,
+                    |bet, _| Some(vec![screens::trader_button(bet, true)?]),
                 )
                 .await
                 {

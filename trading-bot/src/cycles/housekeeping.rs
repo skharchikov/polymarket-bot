@@ -87,6 +87,7 @@ pub async fn housekeeping_cycle(
                 Button::cb("🎯 Open bets", Route::Open { page: 0 }.to_data()),
                 Button::cb("📊 Portfolio", Route::Portfolio.to_data()),
             ]),
+            footer: true,
         };
         let resp = notifier.broadcast_card(&subs, |_| screen.clone()).await;
         prune_unreachable(notifier, portfolio, &resp.failed).await;
@@ -122,7 +123,6 @@ pub async fn housekeeping_cycle(
                     views.push(format::OpenBetView {
                         bet,
                         current_yes_price: None,
-                        poly_url: None,
                     });
                     continue;
                 }
@@ -131,7 +131,6 @@ pub async fn housekeeping_cycle(
                     views.push(format::OpenBetView {
                         bet,
                         current_yes_price: None,
-                        poly_url: None,
                     });
                     continue;
                 }
@@ -215,7 +214,6 @@ pub async fn housekeeping_cycle(
             views.push(format::OpenBetView {
                 bet,
                 current_yes_price: Some(current),
-                poly_url: None,
             });
         }
 
