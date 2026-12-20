@@ -246,11 +246,12 @@ async fn known_wallet(state: &AppState, text: &str) -> Option<String> {
     }
 }
 
-/// The trader named in `text`, matching the argument as stored first, so a
-/// row whose wallet is not an address can still be removed.
+/// The trader named in `text`: a followed one stored exactly as typed, so a
+/// wallet that is not an address can still be removed, else the address in it.
 async fn wallet_to_unfollow(state: &AppState, text: &str) -> Option<String> {
     if let Some(arg) = text.split_whitespace().nth(1)
         && let Ok(Some(t)) = state.portfolio.get_trader_by_wallet(arg).await
+        && t.active
     {
         return Some(t.proxy_wallet);
     }
