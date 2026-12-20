@@ -7,6 +7,7 @@ use crate::cycles;
 use crate::scanner::copy_trader::{CopyTraderMonitor, refresh_followed_trader_stats};
 use crate::scanner::leaderboard_cache::{LEADERBOARD_TTL, LeaderboardCache};
 use crate::state::AppState;
+use crate::telegram::commands::Command;
 use crate::telegram::notifier::{BotKind, TelegramNotifier};
 use polymarket_common::metrics;
 use polymarket_common::polymarket::{CLOB_API, GAMMA_API, PolymarketClient};
@@ -31,19 +32,8 @@ pub async fn run_live(cfg: Arc<CopyTradingConfig>) -> Result<()> {
     runtime::publish_profile(
         &notifier,
         &BotProfile {
-            commands: &[
-                ("start", "Main menu"),
-                ("stats", "Portfolio statistics"),
-                ("copy", "Copied positions"),
-                ("traders", "Followed traders"),
-                ("leaderboard", "Top traders"),
-                ("help", "Help"),
-            ],
-            owner_commands: &[
-                ("follow", "Follow a trader (owner)"),
-                ("unfollow", "Unfollow a trader (owner)"),
-                ("subscribers", "List subscribers (owner)"),
-            ],
+            commands: &Command::menu(),
+            owner_commands: &Command::owner_menu(),
             description: "Copies top Polymarket traders and reports every trade.",
             short_description: "Polymarket copy-trading results",
         },

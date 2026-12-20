@@ -1,24 +1,55 @@
 //! Telegram command and tap dispatch.
 
 use polymarket_common::runtime;
+use polymarket_common::telegram::command;
 use polymarket_common::telegram::html;
 use polymarket_common::telegram::screen::Viewer;
 use polymarket_common::telegram::update::Update;
+use strum::{EnumIter, EnumMessage, EnumString, IntoEnumIterator, IntoStaticStr};
 
 use super::notifier::TelegramNotifier;
 use super::routes::Route;
 use super::screens::{BetMissing, render};
 use crate::state::AppState;
 
-/// Map a typed command to the screen it opens; `None` for unknown commands.
-pub fn command_route(cmd: &str) -> Option<Route> {
-    match cmd {
-        "start" | "help" => Some(Route::Home),
-        "stats" => Some(Route::Portfolio),
-        "open" => Some(Route::Open { page: 0 }),
-        "brier" => Some(Route::Model),
-        "health" => Some(Route::Health),
-        _ => None,
+/// Every command the bot answers, in menu order; the message is its menu description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, EnumMessage, EnumString, IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
+pub enum Command {
+    #[strum(message = "Main menu")]
+    Start,
+    #[strum(message = "Portfolio statistics")]
+    Stats,
+    #[strum(message = "Open positions")]
+    Open,
+    #[strum(message = "Model calibration (Brier)")]
+    Brier,
+    #[strum(message = "Bot health")]
+    Health,
+    #[strum(message = "Help")]
+    Help,
+}
+
+impl Command {
+    /// The screen this command opens.
+    fn route(self) -> Route {
+        match self {
+            Self::Start | Self::Help => Route::Home,
+            Self::Stats => Route::Portfolio,
+            Self::Open => Route::Open { page: 0 },
+            Self::Brier => Route::Model,
+            Self::Health => Route::Health,
+        }
+    }
+
+    /// Entries for Telegram's `/` menu.
+    pub fn menu() -> Vec<(&'static str, &'static str)> {
+        command::menu(Self::iter())
+    }
+
+    /// `"/stats, /open, …"`: the commands that lead away from the home screen.
+    pub fn shortcuts() -> String {
+        command::slash_list(Self::iter().filter(|c| c.route() != Route::Home))
     }
 }
 
@@ -48,12 +79,12 @@ async fn toast(notifier: &TelegramNotifier, callback_id: &str, text: Option<&str
 pub async fn handle_update(state: &AppState, update: Update) {
     match update {
         Update::Command { chat_id, cmd, .. } => {
-            if let Some(route) = command_route(&cmd) {
+            if let Ok(command) = cmd.parse::<Command>() {
                 let viewer = Viewer {
                     is_owner: state.notifier.is_owner(&chat_id),
                     chat_id: chat_id.clone(),
                 };
-                let screen = render(&route, &viewer, state).await;
+                let screen = render(&command.route(), &viewer, state).await;
                 runtime::reply_screen(&state.notifier, &chat_id, screen).await;
             } else {
                 runtime::reply_text(&state.notifier, &chat_id, &unknown_reply(&cmd)).await;
@@ -142,13 +173,34 @@ mod tests {
 
     #[test]
     fn commands_map_to_routes() {
-        assert_eq!(command_route("start"), Some(Route::Home));
-        assert_eq!(command_route("help"), Some(Route::Home));
-        assert_eq!(command_route("stats"), Some(Route::Portfolio));
-        assert_eq!(command_route("open"), Some(Route::Open { page: 0 }));
-        assert_eq!(command_route("brier"), Some(Route::Model));
-        assert_eq!(command_route("health"), Some(Route::Health));
-        assert_eq!(command_route("nope"), None);
+        let route = |cmd: &str| cmd.parse::<Command>().ok().map(Command::route);
+        assert_eq!(route("start"), Some(Route::Home));
+        assert_eq!(route("help"), Some(Route::Home));
+        assert_eq!(route("stats"), Some(Route::Portfolio));
+        assert_eq!(route("open"), Some(Route::Open { page: 0 }));
+        assert_eq!(route("brier"), Some(Route::Model));
+        assert_eq!(route("health"), Some(Route::Health));
+        assert_eq!(route("nope"), None);
+    }
+
+    #[test]
+    fn menu_lists_every_command() {
+        assert_eq!(
+            Command::menu(),
+            [
+                ("start", "Main menu"),
+                ("stats", "Portfolio statistics"),
+                ("open", "Open positions"),
+                ("brier", "Model calibration (Brier)"),
+                ("health", "Bot health"),
+                ("help", "Help"),
+            ]
+        );
+    }
+
+    #[test]
+    fn shortcuts_skip_home_commands() {
+        assert_eq!(Command::shortcuts(), "/stats, /open, /brier, /health");
     }
 
     #[test]
