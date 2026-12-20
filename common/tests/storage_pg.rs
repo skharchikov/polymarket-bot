@@ -1,8 +1,8 @@
-//! Postgres integration tests for bet placement accounting.
+//! Postgres integration tests for storage (placement accounting, reports).
 //!
 //! Ignored by default. Run against a disposable server:
 //!   TEST_DATABASE_URL=postgres://postgres:pg@127.0.0.1:55432/postgres \
-//!     cargo test -p polymarket-common --test place_bet_pg -- --ignored
+//!     cargo test -p polymarket-common --test storage_pg -- --ignored
 //! Each run creates (and leaves behind) a fresh database with all migrations.
 
 use polymarket_common::storage::portfolio::{BetSide, CopyRef, NewBet};
@@ -100,4 +100,19 @@ async fn copy_bet_never_touches_global() {
     let open = p.open_bets().await.unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].copy_ref.as_ref().unwrap().trader, "alice");
+}
+
+#[tokio::test]
+#[ignore = "needs TEST_DATABASE_URL"]
+async fn reports_render_from_live_queries() {
+    let p = fresh_portfolio().await;
+    assert_eq!(
+        p.brier_summary().await.unwrap(),
+        "🎯 *Model Accuracy*\n\nNo resolved predictions yet."
+    );
+    p.place_bet(&bet("balanced", "m3", false)).await.unwrap();
+    let daily = p.daily_summary().await.unwrap();
+    assert!(daily.starts_with("📊 *Daily Portfolio Report*"), "{daily}");
+    assert!(daily.contains("Total bets: 1\n"), "{daily}");
+    assert!(daily.contains("Open: 1 (€10.00 exposed)"), "{daily}");
 }
