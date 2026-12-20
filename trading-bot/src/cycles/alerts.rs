@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use tokio::sync::{RwLock, mpsc};
 
+use crate::execution::BetExecutor;
 use crate::scanner::ws::ActivityAlert;
 use crate::state::AppState;
 use polymarket_common::format;
 use polymarket_common::metrics;
-use polymarket_common::storage::portfolio::{BetSide, NewBet};
+use polymarket_common::storage::portfolio::BetSide;
 
 pub async fn alert_loop(
     state: Arc<AppState>,
@@ -18,8 +19,6 @@ pub async fn alert_loop(
     let scanner = &state.scanner;
     let portfolio = state.portfolio.as_ref();
     let notifier = state.notifier.as_ref();
-    let strategies = state.strategies.as_slice();
-    let cfg = state.cfg.as_ref();
     // Throttle: don't re-assess same market within 15 minutes
     let mut last_assessed: HashMap<String, std::time::Instant> = HashMap::new();
     // Global WS cooldown: max 1 WS-triggered bet per 10 minutes
@@ -162,114 +161,45 @@ pub async fn alert_loop(
                     continue;
                 }
 
-                // Process through strategies — only first matching strategy bets
-                for strat in strategies.iter() {
-                    let sent = portfolio
-                        .strategy_signals_today(&strat.name)
-                        .await
-                        .unwrap_or(0);
-                    if sent >= strat.max_signals_per_day {
+                // Only the first strategy that takes the signal bets.
+                let exec = BetExecutor::new(&state);
+                let mut rejections = Vec::new();
+                let pb = match exec.select(&signal, &mut rejections).await {
+                    Ok(Some(pb)) => pb,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!(err = format!("{e:#}"), "WS strategy selection failed");
                         continue;
                     }
-
-                    let accepted = match strat.evaluate(&signal) {
-                        Some(a) => a,
-                        None => continue,
-                    };
-
-                    let strat_bankroll = portfolio
-                        .strategy_bankroll(&strat.name)
-                        .await
-                        .unwrap_or(0.0);
-                    let raw_bet = strat_bankroll * accepted.kelly_size;
-                    if raw_bet < strat.min_bet {
-                        continue;
+                };
+                match exec.place(&pb).await {
+                    Ok(placed) => {
+                        last_ws_bet = std::time::Instant::now();
+                        ws_bets_today += 1;
+                        let side_emoji = match signal.side {
+                            BetSide::Yes => "🟢 YES",
+                            BetSide::No => "🔴 NO",
+                        };
+                        let msg = format!(
+                            "⚡ *WS-Triggered Bet* ({label} {strat_name})\n\
+                             {signal_msg}\n\n\
+                             💸 Bet: *{side}* `€{cost:.2}` ({shares:.1} shares @ `{price:.1}¢`)\n\
+                             💰 Strategy bankroll: `€{bankroll:.2}`\n\
+                             ✅ _Correlation: {corr_reason}_",
+                            label = pb.strat.label(),
+                            strat_name = pb.strat.name,
+                            side = side_emoji,
+                            signal_msg = signal.to_telegram_message(),
+                            cost = pb.sizing.bet_amount,
+                            shares = pb.sizing.shares,
+                            price = pb.sizing.slipped_price * 100.0,
+                            bankroll = placed.strat_bankroll,
+                            corr_reason = corr_reason,
+                        );
+                        state.broadcaster.broadcast(&msg).await;
                     }
-
-                    let slipped_price = (signal.current_price * (1.0 + cfg.slippage_pct)).min(0.99);
-                    let shares = raw_bet / slipped_price;
-                    let fee = raw_bet * cfg.fee_pct;
-                    let total_cost = raw_bet + fee;
-                    if total_cost > strat_bankroll {
-                        continue;
-                    }
-
-                    let source_str = signal.source.as_str();
-                    let new_bet = NewBet {
-                        market_id: signal.market_id.clone(),
-                        question: signal.question.clone(),
-                        side: signal.side,
-                        entry_price: signal.current_price,
-                        slipped_price,
-                        shares,
-                        cost: raw_bet,
-                        fee,
-                        estimated_prob: signal.estimated_prob,
-                        confidence: signal.confidence,
-                        edge: signal.edge,
-                        kelly_size: accepted.kelly_size,
-                        reasoning: signal.reasoning.clone(),
-                        end_date: signal.end_date.clone(),
-                        context: Some(signal.context.clone()),
-                        strategy: strat.name.clone(),
-                        source: source_str.to_string(),
-                        url: signal.polymarket_url.clone(),
-                        event_slug: signal.event_slug.clone(),
-                        features: signal.features.clone(),
-                        copy_ref: None,
-                        category: None,
-                    };
-
-                    // Log prediction for Brier score tracking
-                    let _ = portfolio
-                        .log_prediction(
-                            &signal.market_id,
-                            source_str,
-                            signal.prior,
-                            signal.estimated_prob,
-                            signal.estimated_prob,
-                            signal.confidence,
-                            signal.edge,
-                        )
-                        .await;
-
-                    match portfolio.place_bet(&new_bet).await {
-                        Ok(_) => {
-                            last_ws_bet = std::time::Instant::now();
-                            ws_bets_today += 1;
-                            let new_bankroll = portfolio
-                                .strategy_bankroll(&strat.name)
-                                .await
-                                .unwrap_or(0.0);
-                            let side_emoji = match signal.side {
-                                BetSide::Yes => "🟢 YES",
-                                BetSide::No => "🔴 NO",
-                            };
-                            let msg = format!(
-                                "⚡ *WS-Triggered Bet* ({label} {strat_name})\n\
-                                 {signal_msg}\n\n\
-                                 💸 Bet: *{side}* `€{cost:.2}` ({shares:.1} shares @ `{price:.1}¢`)\n\
-                                 💰 Strategy bankroll: `€{bankroll:.2}`\n\
-                                 ✅ _Correlation: {corr_reason}_",
-                                label = strat.label(),
-                                strat_name = strat.name,
-                                side = side_emoji,
-                                signal_msg = signal.to_telegram_message(),
-                                cost = raw_bet,
-                                shares = shares,
-                                price = slipped_price * 100.0,
-                                bankroll = new_bankroll,
-                                corr_reason = corr_reason,
-                            );
-                            state.broadcaster.broadcast(&msg).await;
-                            break;
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                err = format!("{e:#}"),
-                                "Failed to place WS-triggered bet"
-                            );
-                        }
+                    Err(e) => {
+                        tracing::error!(err = format!("{e:#}"), "Failed to place WS-triggered bet");
                     }
                 }
             }
