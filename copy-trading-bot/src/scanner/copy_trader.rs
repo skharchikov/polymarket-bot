@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 
 use crate::storage::postgres::{NewCopyTradeEvent, PgPortfolio};
 use polymarket_common::format::chosen_name;
-use polymarket_common::telegram::html;
 
 /// Trades older than this are skipped — price has likely moved too far.
 const STALE_TRADE_SECS: i64 = 300; // 5 minutes
@@ -360,36 +359,6 @@ pub async fn fetch_leaderboard(
     Ok(display)
 }
 
-/// Format the top `n` leaderboard entries as a standalone "consider following"
-/// digest message (MONTH window). Advisory only — the reader chooses who to
-/// `/follow`; the bot never auto-follows.
-pub fn format_top_traders_digest(entries: &[LeaderboardDisplay], n: usize) -> String {
-    let top = &entries[..n.min(entries.len())];
-    if top.is_empty() {
-        return "📈 <b>Top Traders — This Month</b>\n\n<i>No leaderboard data available right now.</i>"
-            .to_string();
-    }
-
-    let mut parts = vec![
-        "📈 <b>Top Traders — This Month</b>".to_string(),
-        "Consider copying — tap a name for their profile:".to_string(),
-        String::new(),
-    ];
-    for e in top {
-        let link = crate::format::profile_link(&e.name, &e.wallet);
-        let pnl = crate::format::format_dollars(e.pnl);
-        let vol = crate::format::format_dollars(e.volume);
-        parts.push(format!(
-            "{}. {link} — PnL: {pnl} | Vol: {vol}\n   {}",
-            e.rank,
-            html::code(&format!("/follow {}", e.wallet))
-        ));
-    }
-    parts.push(String::new());
-    parts.push("<i>Advisory only — you choose who to /follow.</i>".to_string());
-    parts.join("\n")
-}
-
 // ---------------------------------------------------------------------------
 // Activity parsing
 // ---------------------------------------------------------------------------
@@ -612,45 +581,12 @@ impl CopyTraderMonitor {
 mod tests {
     use super::*;
 
-    fn lb(rank: usize, name: &str, pnl: f64, wallet: &str) -> LeaderboardDisplay {
-        LeaderboardDisplay {
-            rank,
-            name: name.to_string(),
-            pnl,
-            volume: pnl * 5.0,
-            wallet: wallet.to_string(),
-        }
-    }
-
     #[test]
     fn unfollowed_traders_only_close_positions() {
         assert!(should_mirror(true, "BUY"));
         assert!(should_mirror(true, "SELL"));
         assert!(should_mirror(false, "SELL"));
         assert!(!should_mirror(false, "BUY"));
-    }
-
-    #[test]
-    fn test_format_top_traders_digest_basic() {
-        let entries = vec![
-            lb(1, "Alice", 120_000.0, "0xabc12345def"),
-            lb(2, "Bob", 50_000.0, "0xdef67890abc"),
-            lb(3, "Carol", 10_000.0, "0x11122233"),
-        ];
-        let out = format_top_traders_digest(&entries, 2);
-        assert!(out.contains("Top Traders"));
-        assert!(out.contains("Alice"));
-        // profile link + follow hint present for the top entry
-        assert!(out.contains("polymarket.com/profile/0xabc12345def"));
-        assert!(out.contains("/follow 0xabc12345def"));
-        // truncated to n = 2
-        assert!(!out.contains("Carol"));
-    }
-
-    #[test]
-    fn test_format_top_traders_digest_empty() {
-        let out = format_top_traders_digest(&[], 5);
-        assert!(out.contains("No leaderboard data"));
     }
 
     /// Deserialize a v2 `{"data": [...]}` activity body into events.
@@ -868,22 +804,6 @@ mod tests {
         assert_eq!(out.chars().count(), ERROR_BODY_SNIPPET + 1);
         assert!(out.ends_with('…'));
         assert_eq!(snippet("short"), "short");
-    }
-
-    #[test]
-    fn test_top_traders_digest_is_html_and_escaped() {
-        let entries = vec![LeaderboardDisplay {
-            rank: 1,
-            name: "a<b".into(),
-            pnl: 100.0,
-            volume: 1000.0,
-            wallet: "0xabc".into(),
-        }];
-        let msg = format_top_traders_digest(&entries, 5);
-        assert!(msg.contains("<b>Top Traders — This Month</b>"), "{msg}");
-        assert!(msg.contains("a&lt;b"), "{msg}");
-        assert!(!msg.contains('*'), "{msg}");
-        assert!(format_top_traders_digest(&[], 5).contains("<i>No leaderboard"));
     }
 
     #[tokio::test]

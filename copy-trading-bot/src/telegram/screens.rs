@@ -15,7 +15,6 @@ use polymarket_common::telegram::screen::{Screen, Viewer};
 
 use super::commands::short_wallet;
 use super::routes::{Origin, Route};
-use crate::cycles::digest::digest_screen;
 use crate::scanner::copy_trader::{LeaderboardDisplay, fetch_trader_stats};
 use crate::scanner::leaderboard_cache::Period;
 use crate::state::AppState;
@@ -107,7 +106,43 @@ pub fn tab_row(current: Period) -> Vec<Button> {
     .collect()
 }
 
-/// Ranked list; traders in `followed` are ticked.
+/// Medal for the top three, the number for the rest.
+fn place(rank: usize) -> String {
+    match rank {
+        1 => "🥇".to_string(),
+        2 => "🥈".to_string(),
+        3 => "🥉".to_string(),
+        n => format!("{n}."),
+    }
+}
+
+/// One line per trader; those in `followed` are ticked and explained below.
+fn ranked_lines(rows: &[LeaderboardDisplay], followed: &HashSet<String>) -> String {
+    if rows.is_empty() {
+        return "No data right now.".to_string();
+    }
+    let is_followed = |r: &LeaderboardDisplay| followed.contains(&r.wallet.to_lowercase());
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {}{} · {} · vol {}",
+                place(r.rank),
+                html::b(&truncate(&r.name, 24)),
+                if is_followed(r) { " ✓" } else { "" },
+                format_dollars(r.pnl),
+                format_dollars(r.volume)
+            )
+        })
+        .collect();
+    let legend = if rows.iter().any(is_followed) {
+        "\n\n✓ = we copy them"
+    } else {
+        ""
+    };
+    format!("{}{legend}", lines.join("\n"))
+}
+
 pub fn leaderboard_text(
     period: Period,
     rows: &[LeaderboardDisplay],
@@ -118,37 +153,48 @@ pub fn leaderboard_text(
         Period::Month => "This month",
         Period::All => "All time",
     };
-    let head = format!("🏆 <b>Leaderboard</b> — {title}");
-    if rows.is_empty() {
-        return format!("{head}\n\nNo data right now.");
-    }
-    let mut any_followed = false;
-    let lines: Vec<String> = rows
+    format!(
+        "🏆 <b>Leaderboard</b> — {title}\n\n{}",
+        ranked_lines(rows, followed)
+    )
+}
+
+/// The daily digest: the first `top_n` of `rows`, with one small button per
+/// place that opens the trader card.
+pub fn digest_screen(
+    rows: &[LeaderboardDisplay],
+    top_n: usize,
+    followed: &HashSet<String>,
+) -> Screen {
+    let top = &rows[..top_n.min(rows.len())];
+    let places: Vec<Button> = top
         .iter()
         .map(|r| {
-            let place = match r.rank {
-                1 => "🥇".to_string(),
-                2 => "🥈".to_string(),
-                3 => "🥉".to_string(),
-                n => format!("{n}."),
-            };
-            let is_followed = followed.contains(&r.wallet.to_lowercase());
-            any_followed |= is_followed;
-            format!(
-                "{place} {}{} · {} · vol {}",
-                html::b(&truncate(&r.name, 24)),
-                if is_followed { " ✓" } else { "" },
-                format_dollars(r.pnl),
-                format_dollars(r.volume)
+            Button::cb(
+                place(r.rank).trim_end_matches('.'),
+                Route::Trader {
+                    wallet: r.wallet.clone(),
+                    from: Origin::Digest,
+                }
+                .to_data(),
             )
         })
         .collect();
-    let legend = if any_followed {
-        "\n\n✓ = we copy them"
-    } else {
-        ""
-    };
-    format!("{head}\n\n{}{legend}", lines.join("\n"))
+    let mut keyboard = Keyboard::new();
+    for row in places.chunks(5) {
+        keyboard = keyboard.row(row.to_vec());
+    }
+    Screen {
+        text: format!(
+            "📈 <b>Top traders this month</b>\n\n{}",
+            ranked_lines(top, followed)
+        ),
+        keyboard: keyboard.row(vec![Button::cb(
+            "🏆 Full leaderboard",
+            Route::Leaderboard(Period::Month).to_data(),
+        )]),
+        footer: true,
+    }
 }
 
 /// Two buttons per row.
@@ -374,7 +420,7 @@ pub fn past_traders_keyboard(rows: &[TraderRow]) -> Keyboard {
 }
 
 /// Wallets we follow, lower-cased. Empty (logged) when they cannot be loaded.
-async fn followed_wallets(state: &AppState) -> HashSet<String> {
+pub async fn followed_wallets(state: &AppState) -> HashSet<String> {
     match state.portfolio.get_active_traders().await {
         Ok(t) => t
             .into_iter()
@@ -627,12 +673,7 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
         Route::Digest => {
             let rows = state.leaderboard.get(&state.http, Period::Month).await?;
             let followed = followed_wallets(state).await;
-            Ok(digest_screen(
-                &rows,
-                state.cfg.digest_top_n,
-                &followed,
-                viewer,
-            ))
+            Ok(digest_screen(&rows, state.cfg.digest_top_n, &followed))
         }
         Route::Leaderboard(p) => {
             let rows = state.leaderboard.get(&state.http, *p).await?;
@@ -879,6 +920,37 @@ mod tests {
         assert!(t.contains("🥇 <b>a&lt;b&gt;</b> ✓ · $2K · vol $2"), "{t}");
         assert!(t.contains("✓ = we copy them"));
         assert!(!leaderboard_text(Period::Month, &rows, &HashSet::new()).contains('✓'));
+    }
+
+    #[test]
+    fn digest_has_one_line_and_one_small_button_per_trader() {
+        let row = |rank| LeaderboardDisplay {
+            rank,
+            name: format!("t{rank}"),
+            pnl: 1500.0,
+            volume: 2000.0,
+            wallet: W.into(),
+        };
+        let rows: Vec<_> = (1..=10).map(row).collect();
+        let s = digest_screen(&rows, 5, &HashSet::new());
+        assert_eq!(
+            texts(&s.keyboard),
+            ["🥇", "🥈", "🥉", "4", "5", "🏆 Full leaderboard"]
+        );
+        assert_eq!(s.keyboard.rows.len(), 2);
+        assert_eq!(datas(&s.keyboard)[0], format!("v1:tr:{W}:g"));
+        assert!(
+            s.text.contains("\n4. <b>t4</b> · $2K · vol $2K\n"),
+            "{}",
+            s.text
+        );
+        assert!(!s.text.contains("t6") && !s.text.contains("/follow"));
+        assert!(s.footer);
+        assert!(
+            digest_screen(&[], 5, &HashSet::new())
+                .text
+                .contains("No data")
+        );
     }
 
     #[test]

@@ -2,20 +2,14 @@
 //!
 //! Once per day, at a configured UTC hour, broadcasts the month's top traders
 //! to all subscribers as *suggestions* to consider copying. This never follows
-//! anyone automatically — the reader chooses who to `/follow`.
-
-use std::collections::HashSet;
+//! anyone automatically; the owner decides on the trader card.
 
 use anyhow::Result;
 use chrono::{Timelike, Utc};
-use polymarket_common::telegram::keyboard::{Button, Keyboard};
-use polymarket_common::telegram::screen::{Screen, Viewer};
 
-use crate::scanner::copy_trader::{
-    LeaderboardDisplay, fetch_leaderboard, format_top_traders_digest,
-};
+use crate::scanner::copy_trader::fetch_leaderboard;
 use crate::state::AppState;
-use crate::telegram::routes::{Origin, Route};
+use crate::telegram::screens::{digest_screen, followed_wallets};
 
 const LAST_DIGEST_KEY: &str = "last_digest_date";
 
@@ -28,57 +22,6 @@ pub fn should_send_digest(
     digest_hour: u32,
 ) -> bool {
     last != Some(today) && current_hour >= digest_hour
-}
-
-/// Per-viewer digest keyboard: one row per suggested trader. The owner gets a
-/// `✅ Follow` button for traders not yet followed; everyone else (and the
-/// owner for already-followed traders) gets a `👤` profile button.
-/// Labels are plain text (Telegram does not parse HTML in button text).
-pub fn digest_keyboard(
-    entries: &[LeaderboardDisplay],
-    followed: &HashSet<String>,
-    viewer: &Viewer,
-) -> Keyboard {
-    let mut kb = Keyboard::new();
-    for e in entries {
-        let is_followed = followed.contains(&e.wallet);
-        let button = if viewer.is_owner && !is_followed {
-            Button::cb(
-                format!("✅ Follow {}", e.name),
-                Route::Follow {
-                    wallet: e.wallet.clone(),
-                    from: Origin::Digest,
-                }
-                .to_data(),
-            )
-        } else {
-            Button::cb(
-                format!("👤 {}", e.name),
-                Route::Trader {
-                    wallet: e.wallet.clone(),
-                    from: Origin::Digest,
-                }
-                .to_data(),
-            )
-        };
-        kb = kb.row(vec![button]);
-    }
-    kb
-}
-
-/// The digest for one viewer: the first `top_n` of `entries`.
-pub fn digest_screen(
-    entries: &[LeaderboardDisplay],
-    top_n: usize,
-    followed: &HashSet<String>,
-    viewer: &Viewer,
-) -> Screen {
-    let top = &entries[..top_n.min(entries.len())];
-    Screen {
-        text: format_top_traders_digest(entries, top_n),
-        keyboard: digest_keyboard(top, followed, viewer),
-        footer: true,
-    }
 }
 
 /// Whether the daily digest actually went out on this tick.
@@ -114,19 +57,8 @@ pub async fn maybe_send_daily_digest(state: &AppState) -> Result<DigestOutcome> 
 
     match fetch_leaderboard(http, "MONTH").await {
         Ok(entries) => {
-            let followed: HashSet<String> = portfolio
-                .get_active_traders()
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!(
-                        err = format!("{e:#}"),
-                        "Digest: failed to load followed traders"
-                    );
-                    Vec::new()
-                })
-                .into_iter()
-                .map(|t| t.proxy_wallet)
-                .collect();
+            let followed = followed_wallets(state).await;
+            let screen = digest_screen(&entries, cfg.digest_top_n, &followed);
             let subs = portfolio
                 .telegram_subscribers(state.notifier.bot_kind())
                 .await
@@ -136,9 +68,7 @@ pub async fn maybe_send_daily_digest(state: &AppState) -> Result<DigestOutcome> 
                 });
             let resp = state
                 .notifier
-                .broadcast_card(&subs, |viewer| {
-                    digest_screen(&entries, cfg.digest_top_n, &followed, viewer)
-                })
+                .broadcast_card(&subs, |_| screen.clone())
                 .await;
             if !resp.failed.is_empty() {
                 let _ = state.fail_tx.send(resp.failed);
@@ -160,72 +90,6 @@ pub async fn maybe_send_daily_digest(state: &AppState) -> Result<DigestOutcome> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn entry(rank: usize, name: &str, wallet: &str) -> LeaderboardDisplay {
-        LeaderboardDisplay {
-            rank,
-            name: name.into(),
-            pnl: 1.0,
-            volume: 2.0,
-            wallet: wallet.into(),
-        }
-    }
-
-    const W1: &str = "0x1111111111111111111111111111111111111111";
-    const W2: &str = "0x2222222222222222222222222222222222222222";
-
-    fn viewer(is_owner: bool) -> Viewer {
-        Viewer {
-            chat_id: "1".into(),
-            is_owner,
-        }
-    }
-
-    fn data_of(kb: &Keyboard) -> Vec<(String, String)> {
-        kb.rows
-            .iter()
-            .flatten()
-            .map(|b| match b {
-                Button::Callback { text, data } => (text.clone(), data.clone()),
-                Button::Url { .. } => panic!("unexpected url button"),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn digest_owner_unfollowed_gets_follow() {
-        let es = [entry(1, "alice", W1)];
-        let kb = digest_keyboard(&es, &HashSet::new(), &viewer(true));
-        assert_eq!(
-            data_of(&kb),
-            vec![("✅ Follow alice".to_string(), format!("v1:fo:{W1}:g"))]
-        );
-    }
-
-    #[test]
-    fn digest_owner_followed_gets_profile() {
-        let es = [entry(1, "alice", W1), entry(2, "bob", W2)];
-        let followed: HashSet<String> = [W1.to_string()].into();
-        let kb = digest_keyboard(&es, &followed, &viewer(true));
-        assert_eq!(
-            data_of(&kb),
-            vec![
-                ("👤 alice".to_string(), format!("v1:tr:{W1}:g")),
-                ("✅ Follow bob".to_string(), format!("v1:fo:{W2}:g")),
-            ]
-        );
-        assert_eq!(kb.rows.len(), 2);
-    }
-
-    #[test]
-    fn digest_non_owner_only_profile_buttons() {
-        let es = [entry(1, "alice", W1), entry(2, "bob", W2)];
-        let kb = digest_keyboard(&es, &HashSet::new(), &viewer(false));
-        let d = data_of(&kb);
-        assert_eq!(d.len(), 2);
-        assert!(d.iter().all(|(_, data)| data.starts_with("v1:tr:")));
-        assert!(d.iter().all(|(t, _)| t.starts_with("👤 ")));
-    }
 
     #[test]
     fn test_waits_for_hour() {
