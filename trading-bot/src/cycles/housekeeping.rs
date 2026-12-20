@@ -1,25 +1,45 @@
 use anyhow::Result;
 use std::time::Duration;
 
-use crate::format;
-use crate::live::{prune_unreachable, random_victory_gif};
-use crate::metrics;
-use crate::scanner::live::LiveScanner;
-use crate::storage::portfolio::BetSide;
-use crate::storage::postgres::PgPortfolio;
-use crate::telegram::notifier::TelegramNotifier;
+use crate::state::AppState;
 use crate::telegram::routes::Route;
+use polymarket_common::format;
+use polymarket_common::metrics;
+use polymarket_common::storage::portfolio::{BetSide, Ledger};
+use polymarket_common::telegram::html;
 use polymarket_common::telegram::keyboard::{Button, Keyboard};
 use polymarket_common::telegram::screen::Screen;
-use polymarket_common::telegram::{delivery, html};
 
-pub async fn housekeeping_cycle(
-    portfolio: &PgPortfolio,
-    notifier: &TelegramNotifier,
-    scanner: &LiveScanner,
-    stop_loss_pct: f64,
-    exit_days_before_expiry: i64,
-) -> Result<()> {
+/// Curated victory GIFs sent on winning bets.
+const VICTORY_GIFS: &[&str] = &[
+    "https://media.giphy.com/media/GBtcj090cj3bBSwgJB/giphy.gif",
+    "https://media.giphy.com/media/Ud0jIDEksXLhSwufo7/giphy.gif",
+    "https://media.giphy.com/media/l4Ep5XhbkPJrgN6JG/giphy.gif",
+    "https://media.giphy.com/media/ddHhhUBn25cuQ/giphy.gif",
+    "https://media.giphy.com/media/iJgoGwkqb1mmH1mES3/giphy.gif",
+    "https://media.giphy.com/media/GxIdtANXpn3qL1FG25/giphy.gif",
+    "https://media.giphy.com/media/fUQ4rhUZJYiQsas6WD/giphy.gif",
+    "https://media.giphy.com/media/1dMNqVx9Kb12EBjFrc/giphy.gif",
+    "https://media.giphy.com/media/RPwrO4b46mOdy/giphy.gif",
+    "https://media.giphy.com/media/yoJC2JaiEMoxIhQhY4/giphy.gif",
+    "https://media.giphy.com/media/Vu5UbNpjpqfMq2UFg0/giphy.gif",
+    "https://media.giphy.com/media/IbZbQr1BiYyOwxySzW/giphy.gif",
+];
+
+fn random_victory_gif() -> &'static str {
+    use std::time::SystemTime;
+    let seed = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as usize;
+    VICTORY_GIFS[seed % VICTORY_GIFS.len()]
+}
+
+pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
+    let portfolio = state.portfolio.as_ref();
+    let scanner = &state.scanner;
+    let stop_loss_pct = state.cfg.stop_loss_pct;
+    let exit_days_before_expiry = state.cfg.exit_days_before_expiry;
     portfolio.reset_daily_if_needed().await?;
 
     // Check if any open bets have resolved
@@ -27,7 +47,7 @@ pub async fn housekeeping_cycle(
 
     for market_id in &open_ids {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        match scanner.check_market_resolution(market_id).await {
+        match scanner.polymarket().resolution(market_id).await {
             Ok(Some(yes_won)) => {
                 // Resolve LLM estimates for calibration tracking
                 if let Err(e) = portfolio.resolve_estimates(market_id, yes_won).await {
@@ -37,18 +57,10 @@ pub async fn housekeeping_cycle(
                     let result_label = if r.won { "WON" } else { "LOST" };
                     let gif =
                         (r.won && r.cost > 0.0 && r.pnl / r.cost >= 1.5).then(random_victory_gif);
-                    let failed = delivery::deliver_close(
-                        notifier,
-                        portfolio,
-                        notifier.bot_kind(),
-                        "bet_alert",
-                        &r,
-                        None,
-                        None,
-                        gif,
-                    )
-                    .await;
-                    prune_unreachable(notifier, portfolio, &failed).await;
+                    state
+                        .broadcaster
+                        .close("bet_alert", &r, None, None, gif)
+                        .await;
                     metrics::record_resolution(&r.strategy, r.won, r.pnl);
                     metrics::record_bankroll(&r.strategy, r.bankroll);
                     tracing::info!(
@@ -77,10 +89,6 @@ pub async fn housekeeping_cycle(
     if portfolio.should_send_daily_report().await? && has_bets {
         portfolio.take_snapshot().await?;
         let report = portfolio.daily_summary().await?;
-        let subs = portfolio
-            .telegram_subscribers(notifier.bot_kind())
-            .await
-            .unwrap_or_default();
         let screen = Screen {
             text: report,
             keyboard: Keyboard::new().row(vec![
@@ -89,8 +97,7 @@ pub async fn housekeeping_cycle(
             ]),
             footer: true,
         };
-        let resp = notifier.broadcast_card(&subs, |_| screen.clone()).await;
-        prune_unreachable(notifier, portfolio, &resp.failed).await;
+        state.broadcaster.broadcast_card(|_| screen.clone()).await;
         match portfolio.prune_cards(60).await {
             Ok(n) if n > 0 => tracing::info!(removed = n, "Pruned old telegram card ids"),
             Ok(_) => {}
@@ -110,14 +117,14 @@ pub async fn housekeeping_cycle(
         .open_bets()
         .await?
         .into_iter()
-        .filter(|b| !b.strategy.starts_with("copy:"))
+        .filter(|b| b.ledger() == Ledger::Ml)
         .collect();
     if !open_bets.is_empty() {
         let mut views = Vec::new();
 
         for bet in &open_bets {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let current = match scanner.fetch_current_price(&bet.market_id).await {
+            let current = match scanner.polymarket().yes_price(&bet.market_id).await {
                 Ok(Some(p)) => p,
                 Ok(None) => {
                     views.push(format::OpenBetView {
@@ -185,18 +192,16 @@ pub async fn housekeeping_cycle(
                 match portfolio.early_exit(bet.id, current, &reason).await {
                     Ok(Some(r)) => {
                         let extra = format!("💡 Reason: {}", html::escape(&reason));
-                        let failed = delivery::deliver_close(
-                            notifier,
-                            portfolio,
-                            notifier.bot_kind(),
-                            "bet_alert",
-                            &r,
-                            Some(bet.side.price_from_yes(current)),
-                            Some(&extra),
-                            None,
-                        )
-                        .await;
-                        prune_unreachable(notifier, portfolio, &failed).await;
+                        state
+                            .broadcaster
+                            .close(
+                                "bet_alert",
+                                &r,
+                                Some(bet.side.price_from_yes(current)),
+                                Some(&extra),
+                                None,
+                            )
+                            .await;
                         tracing::info!(
                             market = %bet.question,
                             strategy = %r.strategy,

@@ -1,7 +1,5 @@
 //! Trading-bot screens: pure keyboard/text builders plus DB-backed `render`.
 
-use std::time::Instant;
-
 use anyhow::Result;
 use polymarket_common::format::OpenBetView;
 use polymarket_common::storage::portfolio::{Bet, BetLive};
@@ -11,23 +9,9 @@ use polymarket_common::telegram::keyboard::{Button, Keyboard};
 use polymarket_common::telegram::screen::{Screen, Viewer};
 
 use super::routes::Route;
-use crate::live::ScanStats;
-use crate::scanner::live::LiveScanner;
-use crate::storage::postgres::PgPortfolio;
-use crate::strategy::StrategyProfile;
+use crate::state::AppState;
 
 pub const PAGE_SIZE: usize = 8;
-
-/// Everything a screen may need, borrowed from the live loop.
-pub struct ScreenCtx<'a> {
-    pub portfolio: &'a PgPortfolio,
-    pub scanner: &'a LiveScanner,
-    pub strategies: &'a [StrategyProfile],
-    /// Bot kind used to scope the subscriber list (`notifier.bot_kind()`).
-    pub bot: &'a str,
-    pub stats: &'a ScanStats,
-    pub start: Instant,
-}
 
 /// Returned by `render` when a `Bet` route points at a missing bet.
 #[derive(Debug)]
@@ -167,13 +151,16 @@ pub fn confirm_keyboard(confirm_data: &str, cancel_data: &str) -> Keyboard {
     ])
 }
 
-async fn admin_screen(ctx: &ScreenCtx<'_>) -> Result<Screen> {
+async fn admin_screen(state: &AppState) -> Result<Screen> {
     let mut rows: Vec<(String, String, bool)> = Vec::new();
-    for p in ctx.strategies {
-        let paused = ctx.portfolio.is_strategy_paused(&p.name).await?;
+    for p in &state.strategies {
+        let paused = state.portfolio.is_strategy_paused(&p.name).await?;
         rows.push((p.label().to_string(), p.name.clone(), paused));
     }
-    let subs = ctx.portfolio.list_subscribers(ctx.bot).await?;
+    let subs = state
+        .portfolio
+        .list_subscribers(state.notifier.bot_kind())
+        .await?;
     let active = subs.iter().filter(|r| r.active).count();
     let mut lines = vec![html::b("🛠 Admin"), String::new()];
     for (label, name, paused) in &rows {
@@ -189,16 +176,16 @@ async fn admin_screen(ctx: &ScreenCtx<'_>) -> Result<Screen> {
 }
 
 /// The health text (shared by `/health` and the Health screen).
-pub async fn health_text(ctx: &ScreenCtx<'_>) -> String {
+pub async fn health_text(state: &AppState) -> String {
     use std::sync::atomic::Ordering;
-    let uptime = ctx.start.elapsed();
+    let uptime = state.started.elapsed();
     let hours = uptime.as_secs() / 3600;
     let mins = (uptime.as_secs() % 3600) / 60;
-    let scans = ctx.stats.scans_completed.load(Ordering::Relaxed);
-    let mkts = ctx.stats.markets_scanned.load(Ordering::Relaxed);
-    let sigs = ctx.stats.signals_found.load(Ordering::Relaxed);
-    let news = ctx.stats.news_new.load(Ordering::Relaxed);
-    let model_line = match ctx.scanner.model_age_secs().await {
+    let scans = state.stats.scans_completed.load(Ordering::Relaxed);
+    let mkts = state.stats.markets_scanned.load(Ordering::Relaxed);
+    let sigs = state.stats.signals_found.load(Ordering::Relaxed);
+    let news = state.stats.news_new.load(Ordering::Relaxed);
+    let model_line = match state.scanner.model_age_secs().await {
         Some(age) => {
             let h = (age / 3600.0) as u64;
             let m = ((age % 3600.0) / 60.0) as u64;
@@ -217,29 +204,33 @@ pub async fn health_text(ctx: &ScreenCtx<'_>) -> String {
 }
 
 /// Render a route for a viewer.
-pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Result<Screen> {
+pub async fn render(route: &Route, viewer: &Viewer, state: &AppState) -> Result<Screen> {
     match route {
         Route::Home => Ok(home_screen(viewer)),
         Route::Portfolio => Ok(Screen {
-            text: ctx.portfolio.stats_summary_ml_only().await?,
+            text: state
+                .portfolio
+                .stats_summary_ml_only(&state.quick_pm)
+                .await?,
             keyboard: back_home(),
             footer: false,
         }),
         Route::Model => Ok(Screen {
-            text: ctx.portfolio.brier_summary().await?,
+            text: state.portfolio.brier_summary().await?,
             keyboard: back_home(),
             footer: false,
         }),
         Route::Health => Ok(Screen {
-            text: health_text(ctx).await,
+            text: health_text(state).await,
             keyboard: back_home(),
             footer: false,
         }),
         Route::Open { page } => {
-            let bets = ctx.portfolio.open_ml_bets().await?;
+            let bets = state.portfolio.open_ml_bets().await?;
             let total = bets.len();
             let page = (*page).min(page_count(total) - 1);
-            let prices = ctx.portfolio.yes_prices(&bets).await;
+            let ids: Vec<&str> = bets.iter().map(|b| b.market_id.as_str()).collect();
+            let prices = state.quick_pm.yes_prices(&ids).await;
             let views: Vec<OpenBetView> = bets
                 .iter()
                 .zip(prices)
@@ -260,21 +251,24 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
             id,
             expanded,
             alert,
-        } => match ctx.portfolio.bet_by_id(*id).await? {
+        } => match state.portfolio.bet_by_id(*id).await? {
             Some(bet) => {
-                let max_signals = ctx
+                let max_signals = state
                     .strategies
                     .iter()
                     .find(|s| s.name == bet.strategy)
                     .map(|s| s.max_signals_per_day);
-                let live = ctx.portfolio.bet_live(&bet, max_signals).await;
+                let live = state
+                    .portfolio
+                    .bet_live(&state.quick_pm, &bet, max_signals)
+                    .await;
                 Ok(bet_screen(&bet, *expanded, *alert, &live))
             }
             None => Err(BetMissing.into()),
         },
         // Pause{confirm:true} and Resume are applied by `handle_tap` before rendering.
         Route::Admin | Route::Resume { .. } | Route::Pause { confirm: true, .. } => {
-            admin_screen(ctx).await
+            admin_screen(state).await
         }
         Route::Pause {
             strategy,
@@ -295,7 +289,10 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
             footer: false,
         }),
         Route::Subscribers => {
-            let rows = ctx.portfolio.list_subscribers(ctx.bot).await?;
+            let rows = state
+                .portfolio
+                .list_subscribers(state.notifier.bot_kind())
+                .await?;
             Ok(Screen {
                 text: polymarket_common::format::format_subscribers(&rows),
                 keyboard: Keyboard::new().row(vec![Button::cb("◀ Admin", Route::Admin.to_data())]),

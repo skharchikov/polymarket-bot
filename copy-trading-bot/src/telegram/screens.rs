@@ -7,7 +7,7 @@ use polymarket_common::format::{
     OpenBetView, TraderRow, format_dollars, format_past_traders, format_subscribers,
     format_traders, truncate,
 };
-use polymarket_common::storage::portfolio::{Bet, BetLive};
+use polymarket_common::storage::portfolio::{Bet, BetLive, Ledger};
 use polymarket_common::telegram::cards;
 use polymarket_common::telegram::html;
 use polymarket_common::telegram::keyboard::{Button, Keyboard};
@@ -454,7 +454,8 @@ fn bet_buttons(mut kb: Keyboard, bets: &[Bet], first: usize) -> Keyboard {
 
 /// Pair each bet with its current price.
 async fn priced<'a>(state: &AppState, bets: &'a [Bet]) -> Vec<OpenBetView<'a>> {
-    let prices = state.portfolio.yes_prices(bets).await;
+    let ids: Vec<&str> = bets.iter().map(|b| b.market_id.as_str()).collect();
+    let prices = state.quick_pm.yes_prices(&ids).await;
     bets.iter()
         .zip(prices)
         .map(|(bet, current_yes_price)| OpenBetView {
@@ -752,7 +753,7 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
     match route {
         Route::Home => Ok(home_screen(viewer)),
         Route::Stats => Ok(Screen {
-            text: state.portfolio.stats_summary_copy().await?,
+            text: state.portfolio.stats_summary_copy(&state.quick_pm).await?,
             keyboard: back_home(),
             footer: false,
         }),
@@ -762,7 +763,7 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
                 .open_bets()
                 .await?
                 .into_iter()
-                .filter(Bet::is_copy)
+                .filter(|b| b.ledger() == Ledger::Copy)
                 .collect();
             let total = bets.len();
             let page = (*page).min(page_count(total) - 1);
@@ -781,7 +782,7 @@ pub async fn render(route: &Route, viewer: &Viewer, ctx: &ScreenCtx<'_>) -> Resu
             alert,
         } => match state.portfolio.bet_by_id(*id).await? {
             Some(bet) => {
-                let live = state.portfolio.bet_live(&bet, None).await;
+                let live = state.portfolio.bet_live(&state.quick_pm, &bet, None).await;
                 Ok(bet_screen(&bet, *expanded, *alert, &live))
             }
             None => Err(BetMissing.into()),

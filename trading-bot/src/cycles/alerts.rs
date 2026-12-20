@@ -4,30 +4,25 @@ use std::time::Duration;
 
 use tokio::sync::{RwLock, mpsc};
 
-use crate::config::AppConfig;
-use crate::format;
-use crate::live::prune_unreachable;
-use crate::metrics;
-use crate::scanner::live::LiveScanner;
+use crate::execution::BetExecutor;
 use crate::scanner::ws::ActivityAlert;
-use crate::storage::portfolio::{BetSide, NewBet};
-use crate::storage::postgres::PgPortfolio;
-use crate::strategy::StrategyProfile;
-use crate::telegram::notifier::TelegramNotifier;
+use crate::state::AppState;
 use crate::telegram::routes::Route;
+use polymarket_common::format;
+use polymarket_common::metrics;
+use polymarket_common::storage::portfolio::BetSide;
+use polymarket_common::telegram::html;
 use polymarket_common::telegram::keyboard::{Button, Keyboard};
 use polymarket_common::telegram::screen::Screen;
-use polymarket_common::telegram::{delivery, html};
 
 pub async fn alert_loop(
+    state: Arc<AppState>,
     mut alert_rx: mpsc::Receiver<ActivityAlert>,
-    scanner: Arc<LiveScanner>,
-    portfolio: Arc<PgPortfolio>,
-    notifier: Arc<TelegramNotifier>,
-    strategies: Arc<Vec<StrategyProfile>>,
-    cfg: Arc<AppConfig>,
     token_map: Arc<RwLock<HashMap<String, String>>>,
 ) {
+    let scanner = &state.scanner;
+    let portfolio = state.portfolio.as_ref();
+    let notifier = state.notifier.as_ref();
     // Throttle: don't re-assess same market within 15 minutes
     let mut last_assessed: HashMap<String, std::time::Instant> = HashMap::new();
     // Global WS cooldown: max 1 WS-triggered bet per 10 minutes
@@ -136,7 +131,7 @@ pub async fn alert_loop(
         );
 
         // Fail closed: without the skip set we can't rule out held events.
-        let skip = match super::ws_skip_set(&portfolio).await {
+        let skip = match super::ws_skip_set(portfolio).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(
@@ -164,8 +159,7 @@ pub async fn alert_loop(
                     signal.side,
                 )];
                 let corr_decisions =
-                    super::portfolio_correlation_check(&scanner, &portfolio, &corr_candidates)
-                        .await;
+                    super::portfolio_correlation_check(scanner, portfolio, &corr_candidates).await;
                 let correlation = corr_decisions.first().map_or("", |d| d.reason.as_str());
                 if let Some(decision) = corr_decisions.first()
                     && !decision.keep
@@ -191,123 +185,33 @@ pub async fn alert_loop(
                     continue;
                 }
 
-                // Process through strategies — only first matching strategy bets
-                for strat in strategies.iter() {
-                    match portfolio.is_strategy_paused(&strat.name).await {
-                        Ok(true) => {
-                            tracing::info!(strategy = %strat.name, "Strategy paused, skipping WS bet");
-                            continue;
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            tracing::warn!(
-                                err = format!("{e:#}"),
-                                strategy = %strat.name,
-                                "Pause check failed, skipping strategy for this alert"
-                            );
-                            continue;
-                        }
-                    }
-                    let sent = portfolio
-                        .strategy_signals_today(&strat.name)
-                        .await
-                        .unwrap_or(0);
-                    if sent >= strat.max_signals_per_day {
+                // Only the first strategy that takes the signal bets.
+                let exec = BetExecutor::new(&state);
+                let mut rejections = Vec::new();
+                let pb = match exec.select(&signal, &mut rejections).await {
+                    Ok(Some(pb)) => pb,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!(err = format!("{e:#}"), "WS strategy selection failed");
                         continue;
                     }
-
-                    let accepted = match strat.evaluate(&signal) {
-                        Some(a) => a,
-                        None => continue,
-                    };
-
-                    let strat_bankroll = portfolio
-                        .strategy_bankroll(&strat.name)
-                        .await
-                        .unwrap_or(0.0);
-                    let raw_bet = strat_bankroll * accepted.kelly_size;
-                    if raw_bet < strat.min_bet {
-                        continue;
-                    }
-
-                    let slipped_price = (signal.current_price * (1.0 + cfg.slippage_pct)).min(0.99);
-                    let shares = raw_bet / slipped_price;
-                    let fee = raw_bet * cfg.fee_pct;
-                    let total_cost = raw_bet + fee;
-                    if total_cost > strat_bankroll {
-                        continue;
-                    }
-
-                    let source_str = signal.source.as_str();
-                    let new_bet = NewBet {
-                        market_id: signal.market_id.clone(),
-                        question: signal.question.clone(),
-                        side: signal.side,
-                        entry_price: signal.current_price,
-                        slipped_price,
-                        shares,
-                        cost: raw_bet,
-                        fee,
-                        estimated_prob: signal.estimated_prob,
-                        confidence: signal.confidence,
-                        edge: signal.edge,
-                        kelly_size: accepted.kelly_size,
-                        reasoning: signal.reasoning.clone(),
-                        end_date: signal.end_date.clone(),
-                        context: Some(signal.bet_context(correlation, true)),
-                        strategy: strat.name.clone(),
-                        source: source_str.to_string(),
-                        url: signal.polymarket_url.clone(),
-                        event_slug: signal.event_slug.clone(),
-                        features: signal.features.clone(),
-                        copy_ref: None,
-                        category: None,
-                    };
-
-                    // Log prediction for Brier score tracking
-                    let _ = portfolio
-                        .log_prediction(
-                            &signal.market_id,
-                            source_str,
-                            signal.prior,
-                            signal.estimated_prob,
-                            signal.estimated_prob,
-                            signal.confidence,
-                            signal.edge,
-                        )
-                        .await;
-
-                    match portfolio.place_bet(&new_bet).await {
-                        Ok(bet_id) => {
-                            last_ws_bet = std::time::Instant::now();
-                            ws_bets_today += 1;
-                            match delivery::broadcast_bet_alert(
-                                &notifier,
-                                &portfolio,
+                };
+                match exec.place(&pb, correlation, true).await {
+                    Ok(bet_id) => {
+                        last_ws_bet = std::time::Instant::now();
+                        ws_bets_today += 1;
+                        state
+                            .broadcaster
+                            .bet_alert(
                                 bet_id,
                                 "bet_alert",
-                                Some(strat.max_signals_per_day),
+                                Some(pb.strat.max_signals_per_day),
                                 |_, _| None,
                             )
-                            .await
-                            {
-                                Ok(failed) => {
-                                    prune_unreachable(&notifier, &portfolio, &failed).await
-                                }
-                                Err(e) => tracing::warn!(
-                                    err = format!("{e:#}"),
-                                    bet_id,
-                                    "WS bet alert delivery failed"
-                                ),
-                            }
-                            break;
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                err = format!("{e:#}"),
-                                "Failed to place WS-triggered bet"
-                            );
-                        }
+                            .await;
+                    }
+                    Err(e) => {
+                        tracing::error!(err = format!("{e:#}"), "Failed to place WS-triggered bet");
                     }
                 }
             }

@@ -61,16 +61,9 @@ pub async fn maybe_send_daily_digest(state: &AppState) -> Result<DigestOutcome> 
         Ok(top) => {
             let owner_card = digest_screen(state, &top, 0, true).await?;
             let subscriber_card = digest_screen(state, &top, 0, false).await?;
-            let subs = portfolio
-                .telegram_subscribers(state.notifier.bot_kind())
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!(err = format!("{e:#}"), "Digest: failed to load subscribers");
-                    Vec::new()
-                });
-            let resp = state
-                .notifier
-                .broadcast_card(&subs, |viewer| {
+            state
+                .broadcaster
+                .broadcast_card(|viewer| {
                     if viewer.is_owner {
                         owner_card.clone()
                     } else {
@@ -78,9 +71,6 @@ pub async fn maybe_send_daily_digest(state: &AppState) -> Result<DigestOutcome> 
                     }
                 })
                 .await;
-            if !resp.failed.is_empty() {
-                let _ = state.fail_tx.send(resp.failed);
-            }
             portfolio.upsert_text_pub(LAST_DIGEST_KEY, &today).await?;
             tracing::info!(top_n = cfg.digest_top_n, "Sent daily top-traders digest");
             Ok(DigestOutcome::Sent)

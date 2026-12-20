@@ -1,14 +1,12 @@
 use anyhow::Result;
 
-use crate::data::models::{fetch_market_by_slug, fetch_yes_prices};
-use crate::metrics;
-use crate::pricing::kelly::fractional_kelly;
 use crate::scanner::copy_trader::fetch_trader_username;
-use crate::signal::SignalSource;
 use crate::state::AppState;
-use crate::storage::portfolio::{BetSide, CopyRef, NewBet};
 use crate::telegram::screens;
-use polymarket_common::telegram::delivery;
+use polymarket_common::metrics;
+use polymarket_common::pricing::kelly::fractional_kelly;
+use polymarket_common::signal::SignalSource;
+use polymarket_common::storage::portfolio::{BetSide, CopyRef, NewBet};
 use polymarket_common::telegram::html;
 
 /// Default bankroll for a newly followed trader.
@@ -72,7 +70,7 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
         // Mirror exits: if the trader sold a position we copied, exit ours too.
         if trade.side == "SELL" {
             // Resolve slug → Gamma numeric ID to match against bets table
-            let gamma_id = match fetch_market_by_slug(&http, &trade.slug).await {
+            let gamma_id = match state.pm.market_by_slug(&trade.slug).await {
                 Ok(m) => m.market_id,
                 Err(e) => {
                     tracing::warn!(slug = %trade.slug, err = format!("{e:#}"), "Copy-exit: failed to resolve market slug");
@@ -86,11 +84,7 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
 
             if let Some(bet) = matching {
                 let ids = [bet.market_id.as_str()];
-                let yes_price = fetch_yes_prices(&http, &ids)
-                    .await
-                    .into_iter()
-                    .next()
-                    .flatten();
+                let yes_price = state.pm.yes_prices(&ids).await.into_iter().next().flatten();
 
                 let Some(current_yes_price) = yes_price else {
                     tracing::warn!(
@@ -126,20 +120,16 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
                             html::escape(trader_name),
                             trade.price * 100.0
                         );
-                        let failed = delivery::deliver_close(
-                            &state.notifier,
-                            portfolio,
-                            state.notifier.bot_kind(),
-                            "copy_alert",
-                            &r,
-                            Some(bet.side.price_from_yes(current_yes_price)),
-                            Some(&extra),
-                            None,
-                        )
-                        .await;
-                        if !failed.is_empty() {
-                            let _ = state.fail_tx.send(failed);
-                        }
+                        state
+                            .broadcaster
+                            .close(
+                                "copy_alert",
+                                &r,
+                                Some(bet.side.price_from_yes(current_yes_price)),
+                                Some(&extra),
+                                None,
+                            )
+                            .await;
                         tracing::info!(
                             market = %gamma_id,
                             trader = %trader_name,
@@ -183,7 +173,7 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
         };
 
         // Fetch market data (resolves slug → Gamma numeric ID + events)
-        let market = match fetch_market_by_slug(&http, &trade.slug).await {
+        let market = match state.pm.market_by_slug(&trade.slug).await {
             Ok(m) => m,
             Err(e) => {
                 tracing::warn!(slug = %trade.slug, err = format!("{e:#}"), "Failed to fetch market for copy-trade");
@@ -212,11 +202,7 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
         // Price drift check — skip if market has moved too far from trader's entry.
         let current_yes_price = {
             let ids = [market.market_id.as_str()];
-            fetch_yes_prices(&http, &ids)
-                .await
-                .into_iter()
-                .next()
-                .flatten()
+            state.pm.yes_prices(&ids).await.into_iter().next().flatten()
         };
         if let Some(current_yes) = current_yes_price {
             // Compare the trader's entry against the current price of the same
@@ -368,7 +354,7 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
             )
             .await;
 
-        match portfolio.place_copy_bet(&new_bet).await {
+        match portfolio.place_bet(&new_bet).await {
             Ok(bet_id) => {
                 let new_bankroll = portfolio.strategy_bankroll(&strategy_name).await?;
                 let open_count = portfolio.open_bets().await?.len();
@@ -376,26 +362,12 @@ pub async fn copy_trade_cycle(state: &AppState) -> Result<()> {
                 metrics::record_bankroll(&strategy_name, new_bankroll);
                 metrics::record_open_bets(open_count as u64);
 
-                match delivery::broadcast_bet_alert(
-                    &state.notifier,
-                    portfolio,
-                    bet_id,
-                    "copy_alert",
-                    None,
-                    |bet, _| Some(vec![screens::trader_button(bet, true)?]),
-                )
-                .await
-                {
-                    Ok(failed) if !failed.is_empty() => {
-                        let _ = state.fail_tx.send(failed);
-                    }
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!(
-                        err = format!("{e:#}"),
-                        bet_id,
-                        "Copy bet alert delivery failed"
-                    ),
-                }
+                state
+                    .broadcaster
+                    .bet_alert(bet_id, "copy_alert", None, |bet, _| {
+                        Some(vec![screens::trader_button(bet, true)?])
+                    })
+                    .await;
                 bets_placed += 1;
             }
             Err(e) => {

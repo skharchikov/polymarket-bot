@@ -3,36 +3,18 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::config::AppConfig;
-use crate::format;
-use crate::live::{ScanStats, notify_owner, prune_unreachable};
-use crate::metrics;
-use crate::scanner::live::{LiveScanner, Signal};
-use crate::storage::portfolio::{BetSide, NewBet};
-use crate::storage::postgres::PgPortfolio;
-use crate::strategy::StrategyProfile;
-use crate::telegram::notifier::TelegramNotifier;
-use polymarket_common::telegram::{delivery, html};
+use crate::execution::{BetExecutor, PendingBet};
+use crate::state::AppState;
+use polymarket_common::format;
+use polymarket_common::metrics;
+use polymarket_common::storage::portfolio::BetSide;
+use polymarket_common::telegram::html;
 
-struct PendingBet<'a> {
-    signal: &'a Signal,
-    strat: &'a StrategyProfile,
-    kelly_size: f64,
-    bet_amount: f64,
-    shares: f64,
-    slipped_price: f64,
-    fee: f64,
-}
-
-pub async fn bet_scan_cycle(
-    portfolio: &PgPortfolio,
-    notifier: &TelegramNotifier,
-    scanner: &LiveScanner,
-    cfg: &AppConfig,
-    stats: &ScanStats,
-    strategies: &[StrategyProfile],
-    seen_headlines: &mut HashSet<String>,
-) -> Result<()> {
+pub async fn bet_scan_cycle(state: &AppState, seen_headlines: &mut HashSet<String>) -> Result<()> {
+    let portfolio = state.portfolio.as_ref();
+    let scanner = &state.scanner;
+    let stats = &state.stats;
+    let strategies = state.strategies.as_slice();
     portfolio.reset_daily_if_needed().await?;
     for s in strategies {
         portfolio.reset_strategy_daily_if_needed(&s.name).await?;
@@ -76,108 +58,16 @@ pub async fn bet_scan_cycle(
                 std::collections::HashSet::new();
 
             // Phase 1: collect all candidates that pass every guard (strategy + kelly + bankroll)
+            let exec = BetExecutor::new(state);
             let mut pending: Vec<PendingBet> = Vec::new();
 
             for signal in &result.signals {
                 if bet_market_ids.contains(&signal.market_id) {
                     continue;
                 }
-                for strat in strategies {
-                    if portfolio.is_strategy_paused(&strat.name).await? {
-                        tracing::info!(strategy = %strat.name, "Strategy paused, skipping bet scan");
-                        continue;
-                    }
-                    let sent = portfolio.strategy_signals_today(&strat.name).await?;
-                    let remaining = strat.max_signals_per_day.saturating_sub(sent);
-                    if remaining == 0 {
-                        tracing::info!(
-                            strategy = %strat.name,
-                            market = %signal.question,
-                            sent = sent,
-                            max = strat.max_signals_per_day,
-                            "Strategy rejected signal (daily limit)"
-                        );
-                        continue;
-                    }
-
-                    let accepted = match strat.evaluate(signal) {
-                        Some(a) => a,
-                        None => {
-                            let eff_edge = signal.edge * signal.confidence;
-                            tracing::info!(
-                                strategy = %strat.name,
-                                market = %signal.question,
-                                eff_edge = format_args!("+{:.1}%", eff_edge * 100.0),
-                                conf = format_args!("{:.0}%", signal.confidence * 100.0),
-                                min_edge = format_args!("{:.0}%", strat.min_effective_edge * 100.0),
-                                min_conf = format_args!("{:.0}%", strat.min_confidence * 100.0),
-                                "Strategy rejected signal (below thresholds)"
-                            );
-                            strategy_rejections.push(format!(
-                                "{} {}: edge {:.1}%/conf {:.0}%",
-                                strat.label(),
-                                format::truncate(&signal.question, 40),
-                                eff_edge * 100.0,
-                                signal.confidence * 100.0,
-                            ));
-                            continue;
-                        }
-                    };
-
-                    let strat_bankroll = portfolio.strategy_bankroll(&strat.name).await?;
-                    let raw_bet = strat_bankroll * accepted.kelly_size;
-                    if raw_bet < strat.min_bet {
-                        tracing::info!(
-                            strategy = %strat.name,
-                            market = %signal.question,
-                            kelly_bet = format_args!("€{raw_bet:.2}"),
-                            min_bet = format_args!("€{:.2}", strat.min_bet),
-                            "Strategy rejected signal (kelly below min)"
-                        );
-                        strategy_rejections.push(format!(
-                            "{} {}: kelly €{:.2} < min €{:.2}",
-                            strat.label(),
-                            format::truncate(&signal.question, 40),
-                            raw_bet,
-                            strat.min_bet,
-                        ));
-                        continue;
-                    }
-                    let bet_amount = raw_bet;
-                    let slipped_price = (signal.current_price * (1.0 + cfg.slippage_pct)).min(0.99);
-                    let shares = bet_amount / slipped_price;
-                    let fee = bet_amount * cfg.fee_pct;
-                    let total_cost = bet_amount + fee;
-
-                    if total_cost > strat_bankroll {
-                        tracing::warn!(
-                            strategy = %strat.name,
-                            bankroll = format_args!("€{strat_bankroll:.2}"),
-                            cost = format_args!("€{total_cost:.2}"),
-                            "Insufficient strategy bankroll"
-                        );
-                        strategy_rejections.push(format!(
-                            "{} {}: cost €{:.2} > bankroll €{:.2}",
-                            strat.label(),
-                            format::truncate(&signal.question, 40),
-                            total_cost,
-                            strat_bankroll,
-                        ));
-                        continue;
-                    }
-
-                    // Passed all guards — queue for correlation check
+                if let Some(pb) = exec.select(signal, &mut strategy_rejections).await? {
                     bet_market_ids.insert(signal.market_id.clone());
-                    pending.push(PendingBet {
-                        signal,
-                        strat,
-                        kelly_size: accepted.kelly_size,
-                        bet_amount,
-                        shares,
-                        slipped_price,
-                        fee,
-                    });
-                    break;
+                    pending.push(pb);
                 }
             }
 
@@ -228,100 +118,38 @@ pub async fn bet_scan_cycle(
                         BetSide::Yes => "🟢 YES",
                         BetSide::No => "🔴 NO",
                     };
-                    notify_owner(
-                        notifier,
-                        &format!(
+                    state
+                        .broadcaster
+                        .notify_owner(&format!(
                             "🚫 <b>Correlation check blocked bet</b>\n\
                              {side} on {question}\n\
                              💬 {reason}",
                             side = side_emoji,
                             question = html::i(&format::truncate(&signal.question, 60)),
                             reason = html::i(&decision.reason),
-                        ),
-                    )
-                    .await;
+                        ))
+                        .await;
                     continue;
                 }
 
-                let new_bet = NewBet {
-                    market_id: signal.market_id.clone(),
-                    question: signal.question.clone(),
-                    side: signal.side,
-                    entry_price: signal.current_price,
-                    slipped_price: pb.slipped_price,
-                    shares: pb.shares,
-                    cost: pb.bet_amount,
-                    fee: pb.fee,
-                    estimated_prob: signal.estimated_prob,
-                    confidence: signal.confidence,
-                    edge: signal.edge,
-                    kelly_size: pb.kelly_size,
-                    reasoning: signal.reasoning.clone(),
-                    end_date: signal.end_date.clone(),
-                    context: Some(signal.bet_context(&decision.reason, false)),
-                    strategy: strat.name.clone(),
-                    source: signal.source.as_str().to_string(),
-                    url: signal.polymarket_url.clone(),
-                    event_slug: signal.event_slug.clone(),
-                    features: signal.features.clone(),
-                    copy_ref: None,
-                    category: None,
-                };
-
-                // Log prediction for Brier score tracking
-                let _ = portfolio
-                    .log_prediction(
-                        &signal.market_id,
-                        signal.source.as_str(),
-                        signal.prior,
-                        signal.estimated_prob,
-                        signal.estimated_prob,
-                        signal.confidence,
-                        signal.edge,
-                    )
-                    .await;
-
-                match portfolio.place_bet(&new_bet).await {
+                match exec.place(pb, &decision.reason, false).await {
                     Ok(bet_id) => {
-                        let new_strat_bankroll = portfolio.strategy_bankroll(&strat.name).await?;
-                        let open_count = portfolio.open_bets().await?.len();
-                        metrics::record_bet(&strat.name, signal.source.as_str(), pb.bet_amount);
-                        metrics::record_bankroll(&strat.name, new_strat_bankroll);
-                        metrics::record_open_bets(open_count as u64);
-                        tracing::info!(
-                            strategy = %strat.name,
-                            market = %signal.question,
-                            side = %signal.side,
-                            cost = format_args!("€{:.2}", pb.bet_amount),
-                            edge = format_args!("+{:.1}%", signal.edge * 100.0),
-                            bankroll = format_args!("€{new_strat_bankroll:.2}"),
-                            "Bet placed"
-                        );
-
                         bets_placed.push(format!(
                             "{} {} €{:.2}",
                             strat.label(),
                             html::escape(&format::truncate(&signal.question, 40)),
-                            pb.bet_amount,
+                            pb.sizing.bet_amount,
                         ));
 
-                        match delivery::broadcast_bet_alert(
-                            notifier,
-                            portfolio,
-                            bet_id,
-                            "bet_alert",
-                            Some(strat.max_signals_per_day),
-                            |_, _| None,
-                        )
-                        .await
-                        {
-                            Ok(failed) => prune_unreachable(notifier, portfolio, &failed).await,
-                            Err(e) => tracing::warn!(
-                                err = format!("{e:#}"),
+                        state
+                            .broadcaster
+                            .bet_alert(
                                 bet_id,
-                                "Bet alert delivery failed"
-                            ),
-                        }
+                                "bet_alert",
+                                Some(strat.max_signals_per_day),
+                                |_, _| None,
+                            )
+                            .await;
 
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
@@ -329,7 +157,7 @@ pub async fn bet_scan_cycle(
                         tracing::error!(
                             strategy = %strat.name,
                             err = format!("{e:#}"),
-                            "Failed to place bet in DB"
+                            "Failed to place bet"
                         );
                     }
                 }
@@ -380,7 +208,7 @@ pub async fn bet_scan_cycle(
 
                 // Rejection details only logged, not sent to Telegram
 
-                notify_owner(notifier, &summary).await;
+                state.broadcaster.notify_owner(&summary).await;
             }
         }
         Err(e) => {

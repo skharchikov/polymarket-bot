@@ -1,5 +1,11 @@
+mod bankroll;
+mod bets;
 pub mod connect;
 pub mod copy_trade;
+mod kv;
 pub mod portfolio;
 pub mod postgres;
+mod predictions;
+mod reports;
+mod subscribers;
 pub mod telegram_messages;

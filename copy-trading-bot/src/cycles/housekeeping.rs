@@ -1,37 +1,22 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::time::Duration;
 
-use crate::data::models::GammaMarket;
 use crate::state::AppState;
-use polymarket_common::telegram::delivery;
-
-const GAMMA_API: &str = "https://gamma-api.polymarket.com";
 
 pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
     let portfolio = state.portfolio.as_ref();
-    let http = &state.http;
     let open_ids = portfolio.open_copy_bet_market_ids().await?;
 
     for market_id in &open_ids {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        match check_market_resolution(http, market_id).await {
+        match state.pm.resolution(market_id).await {
             Ok(Some(yes_won)) => {
                 if let Some(r) = portfolio.resolve_bet(market_id, yes_won).await? {
                     let result_label = if r.won { "WON" } else { "LOST" };
-                    let failed = delivery::deliver_close(
-                        &state.notifier,
-                        portfolio,
-                        state.notifier.bot_kind(),
-                        "copy_alert",
-                        &r,
-                        None,
-                        None,
-                        None,
-                    )
-                    .await;
-                    if !failed.is_empty() {
-                        let _ = state.fail_tx.send(failed);
-                    }
+                    state
+                        .broadcaster
+                        .close("copy_alert", &r, None, None, None)
+                        .await;
                     tracing::info!(
                         market = %market_id,
                         strategy = %r.strategy,
@@ -77,13 +62,4 @@ pub async fn housekeeping_cycle(state: &AppState) -> Result<()> {
         "Copy housekeeping cycle complete"
     );
     Ok(())
-}
-
-async fn check_market_resolution(http: &reqwest::Client, market_id: &str) -> Result<Option<bool>> {
-    let url = format!("{GAMMA_API}/markets/{market_id}");
-    let resp = http.get(&url).send().await?;
-    let text = resp.text().await?;
-    let market: GammaMarket = serde_json::from_str(&text)
-        .with_context(|| format!("failed to parse market {market_id}"))?;
-    Ok(market.resolved_yes())
 }

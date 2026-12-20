@@ -82,15 +82,13 @@ pub async fn broadcast_bet_alert(
     Ok(resp.failed)
 }
 
-/// Announce a close. Recipients with a recorded `(bot, kind, r.bet_id)` card
+/// Announce a close. Recipients with a recorded `(notifier.bot_kind(), kind, r.bet_id)` card
 /// get it edited (stamped) plus a reply with the result text; others get a
 /// standalone result message. `gif` follows as a reply when `Some`.
 /// Returns permanently failed subscriber chats (owner is never listed).
-#[allow(clippy::too_many_arguments)]
 pub async fn deliver_close(
     notifier: &TelegramNotifier,
     portfolio: &PgPortfolio,
-    bot: &str,
     kind: &str,
     r: &ResolvedBet,
     exit_price: Option<f64>,
@@ -98,6 +96,7 @@ pub async fn deliver_close(
     gif: Option<&str>,
 ) -> Vec<String> {
     let bet_id = r.bet_id;
+    let bot = notifier.bot_kind();
     let subs = portfolio
         .telegram_subscribers(bot)
         .await

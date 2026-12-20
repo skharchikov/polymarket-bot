@@ -460,6 +460,131 @@ pub fn format_past_traders(traders: &[TraderRow]) -> String {
     )
 }
 
+/// One resolved model prediction, for Brier scoring.
+pub struct BrierRow {
+    pub source: String,
+    pub posterior: f64,
+    pub market_price: f64,
+    pub outcome: bool,
+}
+
+/// Mean squared error of the model posterior and of the market price.
+fn brier_pair<'a>(rows: impl Iterator<Item = &'a BrierRow>) -> (f64, f64, usize) {
+    let (mut model, mut market, mut n) = (0.0_f64, 0.0_f64, 0usize);
+    for r in rows {
+        let actual = if r.outcome { 1.0 } else { 0.0 };
+        model += (r.posterior - actual).powi(2);
+        market += (r.market_price - actual).powi(2);
+        n += 1;
+    }
+    (model / n as f64, market / n as f64, n)
+}
+
+fn skill_pct(model: f64, market: f64) -> f64 {
+    if market > 0.0 {
+        (1.0 - model / market) * 100.0
+    } else {
+        0.0
+    }
+}
+
+/// `/brier` reply: model vs market Brier score, overall and per source.
+pub fn format_brier(rows: &[BrierRow]) -> String {
+    if rows.is_empty() {
+        return "🎯 <b>Model Accuracy</b>\n\nNo resolved predictions yet.".to_string();
+    }
+    let (model_brier, market_brier, n) = brier_pair(rows.iter());
+    let skill = skill_pct(model_brier, market_brier);
+    let skill_emoji = if skill > 0.0 { "✅" } else { "❌" };
+
+    let mut source_lines = String::new();
+    for source in &["xgboost", "llm_consensus"] {
+        let (sb, smb, sn) = brier_pair(rows.iter().filter(|r| r.source == *source));
+        if sn == 0 {
+            continue;
+        }
+        let ss = skill_pct(sb, smb);
+        let icon = if *source == "xgboost" { "🤖" } else { "🧠" };
+        let se = if ss > 0.0 { "✅" } else { "❌" };
+        source_lines.push_str(&format!(
+            "\n{icon} <i>{source}</i>: <code>{sb:.4}</code> ({sn}) {se} <code>{ss:+.1}%</code>"
+        ));
+    }
+
+    format!(
+        "🎯 <b>Model Accuracy</b>\n\n\
+         📊 Predictions: {n}\n\
+         🤖 Model Brier: <code>{model_brier:.4}</code> (lower = better)\n\
+         📈 Market Brier: <code>{market_brier:.4}</code>\n\
+         {skill_emoji} Skill vs market: <code>{skill:+.1}%</code>\n\
+         {source_lines}\n\n\
+         <i>Brier score: 0 = perfect, 0.25 = random</i>",
+    )
+}
+
+/// Inputs of the daily portfolio report.
+pub struct DailyReport {
+    pub bankroll: f64,
+    pub starting: f64,
+    pub total: i64,
+    pub resolved_count: i64,
+    pub wins: i64,
+    pub losses: i64,
+    pub total_pnl: f64,
+    pub total_fees: f64,
+    pub open_count: i64,
+    pub open_exposure: f64,
+    /// <code>(model brier, predictions, market brier)</code> when any are resolved.
+    pub brier: Option<(f64, usize, f64)>,
+}
+
+pub fn format_daily_report(d: &DailyReport) -> String {
+    let roi = if d.starting > 0.0 {
+        (d.bankroll - d.starting) / d.starting * 100.0
+    } else {
+        0.0
+    };
+    let win_rate = if d.wins + d.losses > 0 {
+        d.wins as f64 / (d.wins + d.losses) as f64 * 100.0
+    } else {
+        0.0
+    };
+
+    let mut msg = format!(
+        "\u{1f4ca} <b>Daily Portfolio Report</b>\n\n\
+         \u{1f4b0} Bankroll: <code>\u{20ac}{bankroll:.2}</code>\n\
+         \u{1f4c8} Starting: <code>\u{20ac}{starting:.2}</code>\n\
+         \u{1f4b5} Total PnL: <code>\u{20ac}{total_pnl:+.2}</code>\n\
+         \u{1f4c9} Total fees: <code>\u{20ac}{total_fees:.2}</code>\n\
+         \u{1f3af} ROI: <code>{roi:+.1}%</code>\n\n\
+         \u{1f4cb} <b>Stats:</b>\n\
+         Total bets: {total}\n\
+         Resolved: {resolved_count} (\u{2705} {wins}W / \u{274c} {losses}L)\n\
+         Win rate: {win_rate:.0}%\n\
+         Open: {open_count} (\u{20ac}{open_exposure:.2} exposed)\n",
+        bankroll = d.bankroll,
+        starting = d.starting,
+        total_pnl = d.total_pnl,
+        total_fees = d.total_fees,
+        total = d.total,
+        resolved_count = d.resolved_count,
+        wins = d.wins,
+        losses = d.losses,
+        open_count = d.open_count,
+        open_exposure = d.open_exposure,
+    );
+
+    if let Some((brier, n_preds, market_brier)) = d.brier {
+        let skill = skill_pct(brier, market_brier);
+        msg.push_str(&format!(
+            "\n\u{1f3af} <b>Model accuracy ({n_preds} predictions):</b>\n\
+             Brier score: <code>{brier:.4}</code> (market: <code>{market_brier:.4}</code>)\n\
+             Skill vs market: <code>{skill:+.1}%</code>\n",
+        ));
+    }
+    msg
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,5 +1004,102 @@ mod tests {
             output.contains("<a href=\"https://polymarket.com/profile/0xbobwallet\">bob</a>"),
             "trader name must be a profile link:\n{output}"
         );
+    }
+
+    // --- brier / daily report ---
+
+    fn brier_row(source: &str, posterior: f64, market_price: f64, outcome: bool) -> BrierRow {
+        BrierRow {
+            source: source.to_string(),
+            posterior,
+            market_price,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn brier_empty() {
+        assert_eq!(
+            format_brier(&[]),
+            "🎯 <b>Model Accuracy</b>\n\nNo resolved predictions yet."
+        );
+    }
+
+    #[test]
+    fn brier_overall_and_per_source() {
+        let rows = vec![
+            brier_row("xgboost", 0.8, 0.6, true),
+            brier_row("xgboost", 0.3, 0.5, false),
+            brier_row("llm_consensus", 0.4, 0.5, true),
+        ];
+        // model: (0.04 + 0.09 + 0.36) / 3 = 0.1633; market: (0.16+0.25+0.25)/3 = 0.22
+        let out = format_brier(&rows);
+        assert_eq!(
+            out,
+            "🎯 <b>Model Accuracy</b>\n\n\
+             📊 Predictions: 3\n\
+             🤖 Model Brier: <code>0.1633</code> (lower = better)\n\
+             📈 Market Brier: <code>0.2200</code>\n\
+             ✅ Skill vs market: <code>+25.8%</code>\n\
+             \n🤖 <i>xgboost</i>: <code>0.0650</code> (2) ✅ <code>+68.3%</code>\
+             \n🧠 <i>llm_consensus</i>: <code>0.3600</code> (1) ❌ <code>-44.0%</code>\n\n\
+             <i>Brier score: 0 = perfect, 0.25 = random</i>"
+        );
+    }
+
+    #[test]
+    fn daily_report_without_brier() {
+        let d = DailyReport {
+            bankroll: 1100.0,
+            starting: 1000.0,
+            total: 10,
+            resolved_count: 8,
+            wins: 5,
+            losses: 3,
+            total_pnl: 100.0,
+            total_fees: 4.5,
+            open_count: 2,
+            open_exposure: 30.0,
+            brier: None,
+        };
+        assert_eq!(
+            format_daily_report(&d),
+            "📊 <b>Daily Portfolio Report</b>\n\n\
+             💰 Bankroll: <code>€1100.00</code>\n\
+             📈 Starting: <code>€1000.00</code>\n\
+             💵 Total PnL: <code>€+100.00</code>\n\
+             📉 Total fees: <code>€4.50</code>\n\
+             🎯 ROI: <code>+10.0%</code>\n\n\
+             📋 <b>Stats:</b>\n\
+             Total bets: 10\n\
+             Resolved: 8 (✅ 5W / ❌ 3L)\n\
+             Win rate: 62%\n\
+             Open: 2 (€30.00 exposed)\n"
+        );
+    }
+
+    #[test]
+    fn daily_report_appends_brier() {
+        let d = DailyReport {
+            bankroll: 0.0,
+            starting: 0.0,
+            total: 0,
+            resolved_count: 0,
+            wins: 0,
+            losses: 0,
+            total_pnl: 0.0,
+            total_fees: 0.0,
+            open_count: 0,
+            open_exposure: 0.0,
+            brier: Some((0.2, 12, 0.25)),
+        };
+        let out = format_daily_report(&d);
+        assert!(out.contains("ROI: <code>+0.0%</code>"));
+        assert!(out.contains("Win rate: 0%"));
+        assert!(out.ends_with(
+            "\n🎯 <b>Model accuracy (12 predictions):</b>\n\
+             Brier score: <code>0.2000</code> (market: <code>0.2500</code>)\n\
+             Skill vs market: <code>+20.0%</code>\n"
+        ));
     }
 }

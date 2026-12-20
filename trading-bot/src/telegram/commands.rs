@@ -1,11 +1,14 @@
 //! Telegram command and tap dispatch.
 
+use polymarket_common::runtime;
 use polymarket_common::telegram::html;
 use polymarket_common::telegram::screen::Viewer;
+use polymarket_common::telegram::update::Update;
 
 use super::notifier::TelegramNotifier;
 use super::routes::Route;
-use super::screens::{BetMissing, ScreenCtx, render};
+use super::screens::{BetMissing, render};
+use crate::state::AppState;
 
 /// Map a typed command to the screen it opens; `None` for unknown commands.
 pub fn command_route(cmd: &str) -> Option<Route> {
@@ -41,16 +44,42 @@ async fn toast(notifier: &TelegramNotifier, callback_id: &str, text: Option<&str
     }
 }
 
+/// Answer one Telegram update. Plain text messages are ignored.
+pub async fn handle_update(state: &AppState, update: Update) {
+    match update {
+        Update::Command { chat_id, cmd, .. } => {
+            if let Some(route) = command_route(&cmd) {
+                let viewer = Viewer {
+                    is_owner: state.notifier.is_owner(&chat_id),
+                    chat_id: chat_id.clone(),
+                };
+                let screen = render(&route, &viewer, state).await;
+                runtime::reply_screen(&state.notifier, &chat_id, screen).await;
+            } else {
+                runtime::reply_text(&state.notifier, &chat_id, &unknown_reply(&cmd)).await;
+            }
+        }
+        Update::Text { .. } => {}
+        Update::Tap {
+            callback_id,
+            chat_id,
+            from_id,
+            message_id,
+            data,
+        } => handle_tap(state, &callback_id, &chat_id, &from_id, message_id, &data).await,
+    }
+}
+
 /// Handle one button tap: parse, gate owner routes, re-render the message in place.
 pub async fn handle_tap(
-    notifier: &TelegramNotifier,
-    ctx: &ScreenCtx<'_>,
+    state: &AppState,
     callback_id: &str,
     chat_id: &str,
     from_id: &str,
     message_id: i64,
     data: &str,
 ) {
+    let notifier = state.notifier.as_ref();
     let Some(route) = Route::parse(data) else {
         return toast(notifier, callback_id, Some(OUTDATED)).await;
     };
@@ -68,10 +97,10 @@ pub async fn handle_tap(
         }
         | Route::Resume { strategy } => {
             let paused = matches!(route, Route::Pause { .. });
-            if !ctx.strategies.iter().any(|p| &p.name == strategy) {
+            if !state.strategies.iter().any(|p| &p.name == strategy) {
                 return toast(notifier, callback_id, Some(OUTDATED)).await;
             }
-            if let Err(e) = ctx.portfolio.set_strategy_paused(strategy, paused).await {
+            if let Err(e) = state.portfolio.set_strategy_paused(strategy, paused).await {
                 tracing::warn!(err = format!("{e:#}"), "Failed to set strategy pause");
                 return toast(notifier, callback_id, Some("⚠️ Something went wrong")).await;
             }
@@ -89,7 +118,7 @@ pub async fn handle_tap(
         chat_id: chat_id.to_string(),
         is_owner,
     };
-    match render(&route, &viewer, ctx).await {
+    match render(&route, &viewer, state).await {
         Ok(screen) => {
             if let Err(e) = notifier.edit_card(chat_id, message_id, &screen).await {
                 tracing::warn!(err = format!("{e:#}"), "Failed to edit card on tap");

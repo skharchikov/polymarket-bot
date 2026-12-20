@@ -6,8 +6,10 @@ use crate::cycles::copy_trade::COPY_TRADER_STARTING_BANKROLL;
 use crate::scanner::copy_trader::{fetch_trader_stats, fetch_trader_username};
 use crate::scanner::leaderboard_cache::Period;
 use crate::state::AppState;
+use polymarket_common::runtime;
 use polymarket_common::telegram::html;
 use polymarket_common::telegram::screen::Viewer;
+use polymarket_common::telegram::update::Update;
 
 /// Map a typed command to the screen it opens; `None` for commands that stay text.
 pub fn command_route(cmd: &str) -> Option<Route> {
@@ -49,6 +51,40 @@ async fn toast(
 ) {
     if let Err(e) = notifier.answer_callback(id, text).await {
         tracing::warn!(err = format!("{e:#}"), "Failed to answer callback");
+    }
+}
+
+/// Answer one Telegram update.
+pub async fn handle_update(state: &AppState, update: Update) {
+    match update {
+        Update::Command {
+            chat_id, cmd, text, ..
+        } => {
+            if let Some(route) = command_route(&cmd) {
+                let viewer = Viewer {
+                    is_owner: state.notifier.is_owner(&chat_id),
+                    chat_id: chat_id.clone(),
+                };
+                let screen = render(&route, &viewer, &ScreenCtx { state }).await;
+                runtime::reply_screen(&state.notifier, &chat_id, screen).await;
+            } else {
+                let reply = handle_command(&cmd, &chat_id, &text, state).await;
+                runtime::reply_text(&state.notifier, &chat_id, &reply).await;
+            }
+        }
+        Update::Text {
+            chat_id,
+            from_id,
+            text,
+            is_reply,
+        } => handle_text(state, &chat_id, &from_id, &text, is_reply).await,
+        Update::Tap {
+            callback_id,
+            chat_id,
+            from_id,
+            message_id,
+            data,
+        } => handle_tap(state, &callback_id, &chat_id, &from_id, message_id, &data).await,
     }
 }
 
@@ -183,9 +219,7 @@ pub async fn handle_text(
     let Some(wallet) = known_wallet(state, text).await else {
         if is_reply {
             let msg = "I couldn't find a wallet address in that. It starts with <code>0x</code> and has 40 more characters.";
-            if let Err(e) = notifier.send_to(chat_id, msg).await {
-                tracing::warn!(err = format!("{e:#}"), "Failed to reply to text");
-            }
+            runtime::reply_text(notifier, chat_id, msg).await;
         }
         return;
     };
@@ -197,20 +231,8 @@ pub async fn handle_text(
         wallet,
         from: Origin::Followed,
     };
-    let sent = match render(&route, &viewer, &ScreenCtx { state }).await {
-        Ok(screen) => notifier
-            .send_card(chat_id, &screen, None)
-            .await
-            .map(|_| ())
-            .map_err(anyhow::Error::from),
-        Err(e) => {
-            let _ = notifier.send_to(chat_id, FAILED).await;
-            Err(e)
-        }
-    };
-    if let Err(e) = sent {
-        tracing::warn!(err = format!("{e:#}"), "Failed to open trader from text");
-    }
+    let screen = render(&route, &viewer, &ScreenCtx { state }).await;
+    runtime::reply_screen(notifier, chat_id, screen).await;
 }
 
 /// The wallet in `text`, spelled the way it is stored when we know the trader.
@@ -236,7 +258,7 @@ pub async fn handle_command(cmd: &str, chat_id: &str, full_text: &str, state: &A
                 "🔒 Only the bot owner can view subscribers.".to_string()
             } else {
                 match portfolio.list_subscribers(notifier.bot_kind()).await {
-                    Ok(subs) => crate::format::format_subscribers(&subs),
+                    Ok(subs) => polymarket_common::format::format_subscribers(&subs),
                     Err(e) => {
                         tracing::warn!(err = format!("{e:#}"), "Failed to load subscribers");
                         "⚠️ Failed to load subscribers".to_string()
